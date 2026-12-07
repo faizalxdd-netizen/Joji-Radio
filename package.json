@@ -3,7 +3,6 @@ const {
   joinVoiceChannel,
   createAudioPlayer,
   createAudioResource,
-  AudioPlayerStatus,
   NoSubscriberBehavior,
   getVoiceConnection,
 } = require('@discordjs/voice');
