@@ -1,82 +1,248 @@
-const { Client, GatewayIntentBits } = require('discord.js');
-const {
-  joinVoiceChannel,
-  createAudioPlayer,
-  createAudioResource,
-  NoSubscriberBehavior,
-  getVoiceConnection,
-} = require('@discordjs/voice');
+// Bot musik Discord (prefix command) - discord.js v14 + discord-player v7
+const { Client, GatewayIntentBits, Events } = require('discord.js');
+const { Player, QueueRepeatMode, useQueue } = require('discord-player');
+const { DefaultExtractors } = require('@discord-player/extractor');
+const { YoutubeiExtractor } = require('discord-player-youtubei');
+
+// Pakai nama variabel token yang sama dengan bot kamu di Railway
+const TOKEN = process.env.DISCORD_TOKEN || process.env.TOKEN;
+const PREFIX = process.env.PREFIX || '!';
 
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.MessageContent, // aktifkan juga di Developer Portal
     GatewayIntentBits.GuildVoiceStates,
   ],
 });
 
-// Ganti URL ini dengan URL stream audio/radio langsung (MP3/AAC/Icecast/Shoutcast)
-const DEFAULT_RADIO_URL = 'https://stream.zeno.fm/0r0xa792kwzuv';
+const player = new Player(client);
 
-const player = createAudioPlayer({
-  behaviors: {
-    noSubscriber: NoSubscriberBehavior.Pause,
-  },
+// Server yang mode 24/7-nya aktif (reset kalau bot restart)
+const mode247 = new Set();
+
+function queueOptions(guildId, channel) {
+  const stay = mode247.has(guildId);
+  return {
+    metadata: { channel },
+    volume: 70,
+    selfDeaf: true,
+    leaveOnEmpty: !stay,
+    leaveOnEnd: !stay,
+    leaveOnStop: !stay,
+    leaveOnEmptyCooldown: 60_000,
+    leaveOnEndCooldown: 60_000,
+  };
+}
+
+function apply247(queue, stay) {
+  queue.options.leaveOnEmpty = !stay;
+  queue.options.leaveOnEnd = !stay;
+  queue.options.leaveOnStop = !stay;
+}
+
+// ---------- Event player ----------
+player.events.on('playerStart', (queue, track) => {
+  queue.metadata.channel
+    .send(`🎶 Sedang diputar: **${track.title}** — ${track.author} (${track.duration})`)
+    .catch(() => {});
 });
 
-player.on('error', (error) => {
-  console.error('Audio player error:', error.message);
+player.events.on('playerError', (queue, error, track) => {
+  console.error('[playerError]', error);
+  queue.metadata.channel
+    .send(`⚠️ Gagal memutar **${track?.title ?? 'lagu ini'}**.`)
+    .catch(() => {});
 });
 
-client.once('ready', () => {
-  console.log(`Bot online sebagai ${client.user.tag}`);
+player.events.on('error', (queue, error) => {
+  console.error('[queueError]', error);
 });
 
-client.on('messageCreate', async (message) => {
+// ---------- Command ----------
+client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot || !message.guild) return;
+  if (!message.content.startsWith(PREFIX)) return;
 
-  if (message.content === '!ping') {
-    return message.reply('Pong! Joji Radio aktif.');
-  }
+  const args = message.content.slice(PREFIX.length).trim().split(/\s+/);
+  const command = (args.shift() || '').toLowerCase();
+  const guildId = message.guild.id;
+  const voiceChannel = message.member?.voice?.channel;
+  const queue = useQueue(guildId);
 
-  // Format: !radio atau !radio <url_stream>
-  if (message.content === '!radio' || message.content.startsWith('!radio ')) {
-    const voiceChannel = message.member?.voice?.channel;
+  // Pastikan user ada di voice channel (dan sama dengan bot, jika bot sedang aktif)
+  const checkVoice = () => {
     if (!voiceChannel) {
-      return message.reply('Masuk ke **voice channel** dulu ya sebelum pakai `!radio`.');
+      message.reply('Masuk ke voice channel dulu ya.');
+      return false;
     }
-
-    const args = message.content.trim().split(/\s+/);
-    const streamUrl = args[1] || DEFAULT_RADIO_URL;
-
-    try {
-      const connection = joinVoiceChannel({
-        channelId: voiceChannel.id,
-        guildId: message.guild.id,
-        adapterCreator: message.guild.voiceAdapterCreator,
-      });
-
-      const resource = createAudioResource(streamUrl);
-      player.play(resource);
-      connection.subscribe(player);
-
-      return message.reply(`Memutar radio di **${voiceChannel.name}**...`);
-    } catch (err) {
-      console.error(err);
-      return message.reply('Gagal memutar radio. Cek izin **Connect & Speak** atau URL stream-nya.');
+    if (queue?.channel && queue.channel.id !== voiceChannel.id) {
+      message.reply('Kamu harus berada di voice channel yang sama dengan bot.');
+      return false;
     }
-  }
+    return true;
+  };
 
-  if (message.content === '!leave') {
-    const connection = getVoiceConnection(message.guild.id);
-    if (!connection) {
-      return message.reply('Joji Radio sedang tidak berada di voice channel.');
+  // Pastikan ada lagu yang sedang diputar
+  const checkPlaying = () => {
+    if (!queue || !queue.currentTrack) {
+      message.reply('Tidak ada lagu yang sedang diputar.');
+      return false;
     }
-    player.stop();
-    connection.destroy();
-    return message.reply('Keluar dari voice channel.');
+    return true;
+  };
+
+  try {
+    switch (command) {
+      case 'ping':
+        return message.reply(`Pong! ${client.ws.ping}ms`);
+
+      case 'play':
+      case 'p': {
+        if (!checkVoice()) return;
+        const query = args.join(' ');
+        if (!query) {
+          return message.reply(`Contoh: \`${PREFIX}play judul lagu atau link\``);
+        }
+        const { track } = await player.play(voiceChannel, query, {
+          requestedBy: message.author,
+          nodeOptions: queueOptions(guildId, message.channel),
+        });
+        return message.reply(`✅ Ditambahkan: **${track.title}**`);
+      }
+
+      case 'skip':
+      case 's':
+        if (!checkVoice() || !checkPlaying()) return;
+        queue.node.skip();
+        return message.reply('⏭️ Dilewati.');
+
+      case 'pause':
+        if (!checkVoice() || !checkPlaying()) return;
+        queue.node.pause();
+        return message.reply('⏸️ Dijeda.');
+
+      case 'resume':
+        if (!checkVoice() || !checkPlaying()) return;
+        queue.node.resume();
+        return message.reply('▶️ Dilanjutkan.');
+
+      case 'stop':
+        if (!checkVoice() || !queue) return;
+        queue.tracks.clear();
+        queue.node.stop();
+        return message.reply('⏹️ Dihentikan dan antrian dikosongkan.');
+
+      case 'leave':
+      case 'dc':
+        if (!checkVoice() || !queue) return;
+        mode247.delete(guildId);
+        queue.delete();
+        return message.reply('👋 Keluar dari voice channel.');
+
+      case 'volume':
+      case 'vol': {
+        if (!checkVoice() || !queue) return;
+        const vol = parseInt(args[0], 10);
+        if (Number.isNaN(vol) || vol < 1 || vol > 100) {
+          return message.reply(`Contoh: \`${PREFIX}volume 50\` (1-100)`);
+        }
+        queue.node.setVolume(vol);
+        return message.reply(`🔊 Volume: ${vol}%`);
+      }
+
+      case 'loop': {
+        if (!checkVoice() || !queue) return;
+        const modes = {
+          off: QueueRepeatMode.OFF,
+          track: QueueRepeatMode.TRACK,
+          queue: QueueRepeatMode.QUEUE,
+          autoplay: QueueRepeatMode.AUTOPLAY,
+        };
+        const mode = (args[0] || '').toLowerCase();
+        if (!(mode in modes)) {
+          return message.reply(`Pilihan: \`${PREFIX}loop off | track | queue | autoplay\``);
+        }
+        queue.setRepeatMode(modes[mode]);
+        return message.reply(`🔁 Loop: ${mode}`);
+      }
+
+      case 'shuffle':
+        if (!checkVoice() || !queue) return;
+        queue.tracks.shuffle();
+        return message.reply('🔀 Antrian diacak.');
+
+      case 'queue':
+      case 'q': {
+        if (!checkPlaying()) return;
+        const tracks = queue.tracks.toArray();
+        const list =
+          tracks
+            .slice(0, 10)
+            .map((t, i) => `${i + 1}. ${t.title}`)
+            .join('\n') || '(kosong)';
+        const more = tracks.length > 10 ? `\n...dan ${tracks.length - 10} lagu lagi` : '';
+        return message.reply(
+          `**Sekarang:** ${queue.currentTrack.title}\n**Antrian:**\n${list}${more}`
+        );
+      }
+
+      case 'nowplaying':
+      case 'np':
+        if (!checkPlaying()) return;
+        return message.reply(
+          `🎧 **${queue.currentTrack.title}** — ${queue.currentTrack.author}\n${queue.node.createProgressBar()}`
+        );
+
+      case '247': {
+        if (!voiceChannel) return message.reply('Masuk ke voice channel dulu ya.');
+        if (mode247.has(guildId)) {
+          mode247.delete(guildId);
+          if (queue) apply247(queue, false);
+          return message.reply('Mode 24/7 dimatikan. Bot akan keluar kalau sudah sepi.');
+        }
+        mode247.add(guildId);
+        let q = queue;
+        if (!q) {
+          q = player.nodes.create(message.guild, queueOptions(guildId, message.channel));
+        } else {
+          apply247(q, true);
+        }
+        if (!q.connection) await q.connect(voiceChannel);
+        return message.reply('✅ Mode 24/7 aktif. Bot akan tetap berada di voice channel.');
+      }
+
+      case 'help':
+        return message.reply(
+          [
+            '**Perintah musik:**',
+            `\`${PREFIX}play <judul/link>\` · \`${PREFIX}skip\` · \`${PREFIX}pause\` · \`${PREFIX}resume\``,
+            `\`${PREFIX}stop\` · \`${PREFIX}leave\` · \`${PREFIX}volume <1-100>\` · \`${PREFIX}loop <off|track|queue|autoplay>\``,
+            `\`${PREFIX}shuffle\` · \`${PREFIX}queue\` · \`${PREFIX}nowplaying\` · \`${PREFIX}247\``,
+          ].join('\n')
+        );
+
+      // TODO: tempel perintah lama botmu di sini (sebelum "default")
+
+      default:
+        return;
+    }
+  } catch (err) {
+    console.error(`[command:${command}]`, err);
+    message.reply('❌ Terjadi kesalahan. Coba lagi, atau coba lagu/link yang lain.').catch(() => {});
   }
 });
 
-client.login(process.env.DISCORD_TOKEN);
+client.once(Events.ClientReady, (c) => {
+  console.log(`Bot aktif sebagai ${c.user.tag}`);
+});
+
+process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', err));
+
+(async () => {
+  // Urutan penting: YouTube extractor dulu, lalu extractor bawaan (SoundCloud, Spotify, dll.)
+  await player.extractors.register(YoutubeiExtractor, {});
+  await player.extractors.loadMulti(DefaultExtractors);
+  await client.login(TOKEN);
+})();
