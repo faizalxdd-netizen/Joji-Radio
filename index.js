@@ -250,6 +250,7 @@ client.on(Events.MessageCreate, async (message) => {
       case 'diag': {
         const q = args.join(' ') || 'joji glimpse of us';
         const lines = [`**Diagnosa untuk:** ${q}`];
+        lines.push(`Extractor terdaftar: ${[...player.extractors.store.keys()].join(', ') || '(kosong)'}`);
 
         try {
           const r = await player.search(q, {
@@ -275,7 +276,14 @@ client.on(Events.MessageCreate, async (message) => {
             lines.push(`SoundCloud: ${r.tracks.length} hasil, pertama: ${t.title}`);
             const s = await t.extractor.stream(t);
             if (typeof s === 'string') {
-              lines.push(`SoundCloud audio (tes 5 detik di ffmpeg): ${await ffmpegProbe(s)}`);
+              let staticBin = null;
+              try {
+                staticBin = require('ffmpeg-static');
+              } catch {}
+              lines.push(`Tes audio 5 detik, ffmpeg sistem: ${await ffmpegProbe('ffmpeg', s)}`);
+              if (staticBin) {
+                lines.push(`Tes audio 5 detik, ffmpeg-static: ${await ffmpegProbe(staticBin, s)}`);
+              }
             } else {
               lines.push('SoundCloud audio: bukan berupa link (stream langsung)');
             }
@@ -329,21 +337,23 @@ function testFfmpeg(label, bin) {
 }
 
 // Coba buka link audio selama 5 detik lewat ffmpeg, kembalikan hasilnya sebagai teks
-function ffmpegProbe(url) {
+function ffmpegProbe(bin, url) {
   return new Promise((resolve) => {
-    let bin = 'ffmpeg';
-    try {
-      bin = require('ffmpeg-static') || 'ffmpeg';
-    } catch {}
     execFile(
       bin,
       ['-hide_banner', '-loglevel', 'error', '-t', '5', '-i', url, '-f', 'null', '-'],
       { timeout: 25_000 },
       (err, stdout, stderr) => {
         const text = String(stderr || '').replace(/https?:\/\/\S+/g, '<url>').trim();
-        if (text) return resolve(`ERROR: ${text.slice(-300)}`);
-        if (err) return resolve(`ERROR: ${String(err.message).slice(0, 200)}`);
-        resolve('OK, tidak ada error');
+        if (!err) return resolve(text ? `OK (catatan: ${text.slice(-120)})` : 'OK');
+        const detail = [
+          err.code != null ? `code=${err.code}` : null,
+          err.signal ? `signal=${err.signal}` : null,
+          err.killed ? 'timeout' : null,
+        ]
+          .filter(Boolean)
+          .join(' ');
+        resolve(`GAGAL ${detail} ${text.slice(-200)}`.trim());
       }
     );
   });
