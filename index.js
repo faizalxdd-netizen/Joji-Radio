@@ -1,6 +1,6 @@
 // Bot musik Discord (prefix command) - discord.js v14 + discord-player v7
 const { Client, GatewayIntentBits, Events } = require('discord.js');
-const { Player, QueueRepeatMode, useQueue } = require('discord-player');
+const { Player, QueueRepeatMode, QueryType, useQueue } = require('discord-player');
 const { DefaultExtractors } = require('@discord-player/extractor');
 const { YoutubeiExtractor } = require('discord-player-youtubei');
 
@@ -105,11 +105,21 @@ client.on(Events.MessageCreate, async (message) => {
         if (!query) {
           return message.reply(`Contoh: \`${PREFIX}play judul lagu atau link\``);
         }
-        const { track } = await player.play(voiceChannel, query, {
+        const opts = {
           requestedBy: message.author,
           nodeOptions: queueOptions(guildId, message.channel),
-        });
-        return message.reply(`✅ Ditambahkan: **${track.title}**`);
+        };
+        let result;
+        try {
+          result = await player.play(voiceChannel, query, opts);
+        } catch (e) {
+          console.error('[play] Pencarian utama gagal, coba SoundCloud:', e.message);
+          result = await player.play(voiceChannel, query, {
+            ...opts,
+            searchEngine: QueryType.SOUNDCLOUD_SEARCH,
+          });
+        }
+        return message.reply(`✅ Ditambahkan: **${result.track.title}**`);
       }
 
       case 'skip':
@@ -230,7 +240,7 @@ client.on(Events.MessageCreate, async (message) => {
     }
   } catch (err) {
     console.error(`[command:${command}]`, err);
-    message.reply('❌ Terjadi kesalahan. Coba lagi, atau coba lagu/link yang lain.').catch(() => {});
+    message.reply(`❌ ${String(err.message).slice(0, 300)}`).catch(() => {});
   }
 });
 
@@ -244,5 +254,6 @@ process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', 
   // Urutan penting: YouTube extractor dulu, lalu extractor bawaan (SoundCloud, Spotify, dll.)
   await player.extractors.register(YoutubeiExtractor, {});
   await player.extractors.loadMulti(DefaultExtractors);
+  console.log('Extractor aktif:', [...player.extractors.store.keys()]);
   await client.login(TOKEN);
 })();
