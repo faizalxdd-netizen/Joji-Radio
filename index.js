@@ -60,6 +60,27 @@ player.events.on('error', (queue, error) => {
   console.error('[queueError]', error);
 });
 
+// ---------- Log diagnosa suara (bisa dihapus kalau sudah beres) ----------
+player.events.on('connection', (queue) => {
+  console.log('[voice] terhubung ke', queue.channel?.name);
+});
+player.events.on('disconnect', (queue) => {
+  console.log('[voice] terputus dari', queue.channel?.name);
+});
+player.events.on('emptyChannel', (queue) => {
+  console.log('[voice] channel kosong:', queue.channel?.name);
+});
+player.events.on('emptyQueue', () => {
+  console.log('[player] antrian habis');
+});
+player.events.on('playerFinish', (queue, track) => {
+  console.log('[player] selesai:', track.title);
+});
+player.events.on('playerStart', (queue) => {
+  const status = queue.dispatcher?.voiceConnection?.state?.status;
+  console.log('[voice] status koneksi saat lagu mulai:', status);
+});
+
 // ---------- Command ----------
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot || !message.guild) return;
@@ -78,7 +99,9 @@ client.on(Events.MessageCreate, async (message) => {
       return false;
     }
     if (queue?.channel && queue.channel.id !== voiceChannel.id) {
-      message.reply('Kamu harus berada di voice channel yang sama dengan bot.');
+      message.reply(
+        `Bot sedang di **${queue.channel.name}**, sedangkan kamu di **${voiceChannel.name}**. Pindah ke channel yang sama, atau ketik \`${PREFIX}leave\` dulu.`
+      );
       return false;
     }
     return true;
@@ -255,5 +278,10 @@ process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', 
   await player.extractors.register(YoutubeiExtractor, {});
   await player.extractors.loadMulti(DefaultExtractors);
   console.log('Extractor aktif:', [...player.extractors.store.keys()]);
+  try {
+    console.log(player.scanDeps());
+  } catch (e) {
+    console.log('scanDeps tidak tersedia:', e.message);
+  }
   await client.login(TOKEN);
 })();
