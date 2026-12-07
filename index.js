@@ -3,7 +3,9 @@ const { execFile } = require('node:child_process');
 const { Client, GatewayIntentBits, Events } = require('discord.js');
 const { Player, QueueRepeatMode, QueryType, useQueue } = require('discord-player');
 const { DefaultExtractors } = require('@discord-player/extractor');
-const { YoutubeiExtractor } = require('discord-player-youtubei');
+const youtubeModule = require('discord-player-youtubei');
+// Nama class berbeda antar versi paket, jadi dua-duanya dicoba
+const YoutubeExtractorClass = youtubeModule.YoutubeExtractor || youtubeModule.YoutubeiExtractor;
 
 // Pakai nama variabel token yang sama dengan bot kamu di Railway
 const TOKEN = process.env.DISCORD_TOKEN || process.env.TOKEN;
@@ -41,6 +43,55 @@ function apply247(queue, stay) {
   queue.options.leaveOnEmpty = !stay;
   queue.options.leaveOnEnd = !stay;
   queue.options.leaveOnStop = !stay;
+}
+
+// ---------- Helper pencarian ----------
+const STREAMING_LINK = /^https?:\/\/(open\.spotify\.com|spotify\.link|music\.apple\.com)\//i;
+
+// Cari lagu: YouTube dulu, kalau kosong/gagal pakai SoundCloud
+async function searchTracks(query, user) {
+  for (const engine of [QueryType.YOUTUBE_SEARCH, QueryType.SOUNDCLOUD_SEARCH]) {
+    try {
+      const res = await player.search(query, { requestedBy: user, searchEngine: engine });
+      if (res.tracks.length) return res.tracks;
+    } catch (e) {
+      console.error(`[search:${engine}]`, e.message);
+    }
+  }
+  return [];
+}
+
+// Cari audio untuk lagu dari link Spotify/Apple Music (berdasarkan judul + artis)
+async function findAudioFor(item, user) {
+  const tracks = await searchTracks(`${item.author || ''} ${item.title}`.trim(), user);
+  const artist = String(item.author || '').toLowerCase();
+  return (artist && tracks.find((t) => t.author.toLowerCase().includes(artist))) || tracks[0] || null;
+}
+
+// Baca judul/artis dari link Spotify/Apple Music, lalu putar audionya dari YouTube/SoundCloud
+async function playStreamingLink(message, voiceChannel, url, guildId) {
+  const meta = await player.search(url, { requestedBy: message.author });
+  const items = meta.tracks.slice(0, 20);
+  if (!items.length) throw new Error('Link tidak bisa dibaca. Pastikan link lagu/playlist-nya publik.');
+
+  let added = 0;
+  for (const item of items) {
+    const found = await findAudioFor(item, message.author);
+    if (!found) continue;
+    if (added === 0) {
+      await player.play(voiceChannel, found, {
+        requestedBy: message.author,
+        nodeOptions: queueOptions(guildId, message.channel),
+      });
+    } else {
+      const q = useQueue(guildId);
+      if (!q) break;
+      q.addTrack(found);
+    }
+    added++;
+  }
+  if (!added) throw new Error('Audio untuk lagu itu tidak ditemukan.');
+  return added;
 }
 
 // ---------- Event player ----------
@@ -128,6 +179,12 @@ client.on(Events.MessageCreate, async (message) => {
         const query = args.join(' ');
         if (!query) {
           return message.reply(`Contoh: \`${PREFIX}play judul lagu atau link\``);
+        }
+        if (STREAMING_LINK.test(query)) {
+          const n = await playStreamingLink(message, voiceChannel, query, guildId);
+          return message.reply(
+            `✅ ${n} lagu ditambahkan dari link itu (audionya dicari di YouTube/SoundCloud).`
+          );
         }
         const opts = {
           requestedBy: message.author,
@@ -247,6 +304,36 @@ client.on(Events.MessageCreate, async (message) => {
         return message.reply('✅ Mode 24/7 aktif. Bot akan tetap berada di voice channel.');
       }
 
+      case 'search':
+      case 'find': {
+        if (!checkVoice()) return;
+        const query = args.join(' ');
+        if (!query) return message.reply(`Contoh: \`${PREFIX}search joji glimpse of us\``);
+        const tracks = (await searchTracks(query, message.author)).slice(0, 5);
+        if (!tracks.length) return message.reply('Tidak ada hasil.');
+        const list = tracks
+          .map((t, i) => `**${i + 1}.** ${t.title} — ${t.author} (${t.duration})`)
+          .join('\n');
+        await message.reply(`${list}\n\nBalas dengan angka **1-${tracks.length}** dalam 30 detik, atau ketik \`batal\`.`);
+        const collected = await message.channel.awaitMessages({
+          filter: (m) =>
+            m.author.id === message.author.id && /^([1-5]|batal)$/i.test(m.content.trim()),
+          max: 1,
+          time: 30_000,
+        });
+        const answer = collected.first();
+        if (!answer) return message.reply('Waktu habis, pencarian dibatalkan.');
+        const text = answer.content.trim().toLowerCase();
+        if (text === 'batal') return message.reply('Dibatalkan.');
+        const chosen = tracks[parseInt(text, 10) - 1];
+        if (!chosen) return message.reply('Nomor tidak valid.');
+        await player.play(voiceChannel, chosen, {
+          requestedBy: message.author,
+          nodeOptions: queueOptions(guildId, message.channel),
+        });
+        return message.reply(`✅ Ditambahkan: **${chosen.title}**`);
+      }
+
       case 'diag': {
         const q = args.join(' ') || 'joji glimpse of us';
         const lines = [`**Diagnosa untuk:** ${q}`];
@@ -301,7 +388,7 @@ client.on(Events.MessageCreate, async (message) => {
             '**Perintah musik:**',
             `\`${PREFIX}play <judul/link>\` · \`${PREFIX}skip\` · \`${PREFIX}pause\` · \`${PREFIX}resume\``,
             `\`${PREFIX}stop\` · \`${PREFIX}leave\` · \`${PREFIX}volume <1-100>\` · \`${PREFIX}loop <off|track|queue|autoplay>\``,
-            `\`${PREFIX}shuffle\` · \`${PREFIX}queue\` · \`${PREFIX}nowplaying\` · \`${PREFIX}247\``,
+            `\`${PREFIX}shuffle\` · \`${PREFIX}queue\` · \`${PREFIX}nowplaying\` · \`${PREFIX}247\` · \`${PREFIX}search <judul>\``,
           ].join('\n')
         );
 
@@ -368,7 +455,13 @@ function ffmpegProbe(bin, url) {
   }
 
   // Urutan penting: YouTube extractor dulu, lalu extractor bawaan (SoundCloud, Spotify, dll.)
-  await player.extractors.register(YoutubeiExtractor, {});
+  try {
+    // YOUTUBE_COOKIE (opsional): cookie akun YouTube, kalau YouTube diblokir dari server
+    const ytOptions = process.env.YOUTUBE_COOKIE ? { cookie: process.env.YOUTUBE_COOKIE } : {};
+    await player.extractors.register(YoutubeExtractorClass, ytOptions);
+  } catch (e) {
+    console.error('[youtube] extractor gagal didaftarkan:', e);
+  }
   await player.extractors.loadMulti(DefaultExtractors);
   console.log('Extractor aktif:', [...player.extractors.store.keys()]);
   try {
