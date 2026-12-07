@@ -1,22 +1,14 @@
-const { Client, GatewayIntentBits } = require('discord.js');
-
-const client = new Client({
-  intents: [
-    GatewayIntentBits.Guilds,
-    GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent
-  ]
-});
-
-client.once('ready', () => {
-  console.log(`Bot online sebagai ${client.user.tag}`);
-});
-
-client.on('messageCreate', (message) => {
-  if (message.author.bot) return;
-  if (message.content === '!ping') {
-    message.reply('Pong! Joji Radio aktif.');
+{
+  "name": "joji-radio",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.16.3",
+    "@discordjs/voice": "^0.17.0",
+    "libsodium-wrappers": "^0.7.15",
+    "opusscript": "^0.0.8"
   }
-});
-
-client.login(process.env.DISCORD_TOKEN);
+}
