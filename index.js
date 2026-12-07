@@ -1,4 +1,5 @@
 // Bot musik Discord (prefix command) - discord.js v14 + discord-player v7
+const { execFile } = require('node:child_process');
 const { Client, GatewayIntentBits, Events } = require('discord.js');
 const { Player, QueueRepeatMode, QueryType, useQueue } = require('discord-player');
 const { DefaultExtractors } = require('@discord-player/extractor');
@@ -61,6 +62,9 @@ player.events.on('error', (queue, error) => {
 });
 
 // ---------- Log diagnosa suara (bisa dihapus kalau sudah beres) ----------
+player.events.on('debug', (queue, message) => {
+  console.log('[debug]', message);
+});
 player.events.on('connection', (queue) => {
   console.log('[voice] terhubung ke', queue.channel?.name);
 });
@@ -273,7 +277,28 @@ client.once(Events.ClientReady, (c) => {
 
 process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', err));
 
+// Cek apakah ffmpeg bisa dijalankan dan mendukung https (dipakai untuk membuka link lagu)
+function testFfmpeg(label, bin) {
+  execFile(bin, ['-hide_banner', '-protocols'], (err, stdout) => {
+    if (err) {
+      console.log(`[ffmpeg] ${label}: TIDAK BISA DIJALANKAN (${err.code || err.message})`);
+      return;
+    }
+    const out = String(stdout);
+    console.log(
+      `[ffmpeg] ${label}: OK | https=${/\bhttps\b/.test(out)} | tls=${/\btls\b/.test(out)}`
+    );
+  });
+}
+
 (async () => {
+  testFfmpeg('sistem (apt)', 'ffmpeg');
+  try {
+    testFfmpeg('ffmpeg-static', require('ffmpeg-static'));
+  } catch (e) {
+    console.log('[ffmpeg] ffmpeg-static tidak tersedia:', e.message);
+  }
+
   // Urutan penting: YouTube extractor dulu, lalu extractor bawaan (SoundCloud, Spotify, dll.)
   await player.extractors.register(YoutubeiExtractor, {});
   await player.extractors.loadMulti(DefaultExtractors);
