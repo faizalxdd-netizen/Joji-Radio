@@ -62,9 +62,6 @@ player.events.on('error', (queue, error) => {
 });
 
 // ---------- Log diagnosa suara (bisa dihapus kalau sudah beres) ----------
-player.events.on('debug', (queue, message) => {
-  console.log('[debug]', message);
-});
 player.events.on('connection', (queue) => {
   console.log('[voice] terhubung ke', queue.channel?.name);
 });
@@ -250,6 +247,46 @@ client.on(Events.MessageCreate, async (message) => {
         return message.reply('✅ Mode 24/7 aktif. Bot akan tetap berada di voice channel.');
       }
 
+      case 'diag': {
+        const q = args.join(' ') || 'joji glimpse of us';
+        const lines = [`**Diagnosa untuk:** ${q}`];
+
+        try {
+          const r = await player.search(q, {
+            requestedBy: message.author,
+            searchEngine: QueryType.YOUTUBE_SEARCH,
+          });
+          lines.push(
+            `YouTube: ${r.tracks.length} hasil (extractor: ${r.extractor?.identifier ?? 'N/A'})`
+          );
+        } catch (e) {
+          lines.push(`YouTube: ERROR - ${String(e.message).slice(0, 200)}`);
+        }
+
+        try {
+          const r = await player.search(q, {
+            requestedBy: message.author,
+            searchEngine: QueryType.SOUNDCLOUD_SEARCH,
+          });
+          const t = r.tracks[0];
+          if (!t) {
+            lines.push('SoundCloud: 0 hasil');
+          } else {
+            lines.push(`SoundCloud: ${r.tracks.length} hasil, pertama: ${t.title}`);
+            const s = await t.extractor.stream(t);
+            if (typeof s === 'string') {
+              lines.push(`SoundCloud audio (tes 5 detik di ffmpeg): ${await ffmpegProbe(s)}`);
+            } else {
+              lines.push('SoundCloud audio: bukan berupa link (stream langsung)');
+            }
+          }
+        } catch (e) {
+          lines.push(`SoundCloud: ERROR - ${String(e.message).slice(0, 200)}`);
+        }
+
+        return message.reply(lines.join('\n').slice(0, 1900));
+      }
+
       case 'help':
         return message.reply(
           [
@@ -287,6 +324,27 @@ function testFfmpeg(label, bin) {
     const out = String(stdout);
     console.log(
       `[ffmpeg] ${label}: OK | https=${/\bhttps\b/.test(out)} | tls=${/\btls\b/.test(out)}`
+    );
+  });
+}
+
+// Coba buka link audio selama 5 detik lewat ffmpeg, kembalikan hasilnya sebagai teks
+function ffmpegProbe(url) {
+  return new Promise((resolve) => {
+    let bin = 'ffmpeg';
+    try {
+      bin = require('ffmpeg-static') || 'ffmpeg';
+    } catch {}
+    execFile(
+      bin,
+      ['-hide_banner', '-loglevel', 'error', '-t', '5', '-i', url, '-f', 'null', '-'],
+      { timeout: 25_000 },
+      (err, stdout, stderr) => {
+        const text = String(stderr || '').replace(/https?:\/\/\S+/g, '<url>').trim();
+        if (text) return resolve(`ERROR: ${text.slice(-300)}`);
+        if (err) return resolve(`ERROR: ${String(err.message).slice(0, 200)}`);
+        resolve('OK, tidak ada error');
+      }
     );
   });
 }
