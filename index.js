@@ -1,20 +1,19 @@
 // =====================================================================
 //  Joji - bot musik Discord ala Jockie Music
-//  discord.js v14 + discord-player v7
+//  discord.js v14 + Lavalink (lavalink-client)
 //
-//  Perubahan utama:
-//   - Pencarian lewat YouTube Music (kategori "Songs") = versi resmi artis,
-//     bukan cover/upload random. Hasil YouTube biasa diberi peringkat ulang.
-//   - Link Spotify/Apple Music dicocokkan lewat judul + artis + durasi.
-//   - Audio: format terbaik, buffer lebih besar, volume awal 100,
-//     bitrate encoder mengikuti channel, filter yang tak dipakai dimatikan.
-//   - Perintah baru: !hq (naikkan bitrate channel). !diag khusus admin.
+//  Audio diproses server Lavalink terpisah (lihat folder lavalink/), bukan oleh
+//  bot ini. Bot hanya mengirim perintah, jadi lebih ringan dan tidak ikut
+//  rusak saat YouTube mengubah sistemnya.
 //
-//  Variables opsional (Railway):
-//    DISCORD_TOKEN / TOKEN, PREFIX, YOUTUBE_COOKIE,
-//    YT_CLIENT  (coba WEB / ANDROID / TV_EMBEDDED kalau suara masih kurang)
+//  Variables Railway:
+//    DISCORD_TOKEN (atau TOKEN)   token bot
+//    LAVALINK_HOST                domain server Lavalink, tanpa https://
+//    LAVALINK_PASSWORD            password Lavalink
+//    LAVALINK_PORT                default 443 (2333 kalau LAVALINK_SECURE=false)
+//    LAVALINK_SECURE              default true
+//    PREFIX                       default !
 // =====================================================================
-const { execFile } = require('node:child_process');
 const {
   Client,
   GatewayIntentBits,
@@ -25,18 +24,19 @@ const {
   ButtonStyle,
   ActivityType,
   PermissionFlagsBits,
+  MessageFlags,
 } = require('discord.js');
-const { Player, QueueRepeatMode, QueryType, useQueue } = require('discord-player');
-const { DefaultExtractors } = require('@discord-player/extractor');
-const youtubeModule = require('discord-player-youtubei');
-// Nama class berbeda antar versi paket, jadi dua-duanya dicoba
-const YoutubeExtractorClass = youtubeModule.YoutubeExtractor || youtubeModule.YoutubeiExtractor;
+const { LavalinkManager } = require('lavalink-client');
 
-// Pakai nama variabel token yang sama dengan bot kamu di Railway
 const TOKEN = process.env.DISCORD_TOKEN || process.env.TOKEN;
 const PREFIX = process.env.PREFIX || '!';
 const COLOR = 0x2b2d31;
 const NO_PING = { repliedUser: false };
+
+const LAVA_HOST = process.env.LAVALINK_HOST || '';
+const LAVA_PASS = process.env.LAVALINK_PASSWORD || '';
+const LAVA_SECURE = (process.env.LAVALINK_SECURE || 'true') !== 'false';
+const LAVA_PORT = Number(process.env.LAVALINK_PORT || (LAVA_SECURE ? 443 : 2333));
 
 const client = new Client({
   intents: [
@@ -47,18 +47,70 @@ const client = new Client({
   ],
 });
 
-const player = new Player(client);
-
 // Server yang mode 24/7-nya aktif (reset kalau bot restart)
 const mode247 = new Set();
+const nowPlayingMsg = new Map(); // guildId -> pesan "Started playing"
+
+// ---------------------------------------------------------------------
+//  Logika pemilihan lagu (fungsi murni, mudah diuji)
+// ---------------------------------------------------------------------
+// <PURE>
+// Kata yang menandakan user memang mau versi tertentu (cover, remix, dst.)
+const VARIAN =
+  /\b(cover|covers|live|remix|mashup|instrumental|karaoke|acoustic|nightcore|slowed|reverb|sped\s?up|8d|bass\s?boosted|lyrics?|lirik|reaction|tutorial|piano|version|edit|loop|1\s?hour)\b/i;
+// Video yang hampir pasti bukan lagu aslinya
+const NOISE = /\b(tiktok|shorts|compilation|full album|reaction|review|karaoke|tutorial)\b/i;
+
+const normalize = (s) =>
+  String(s || '')
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+const tokens = (s) => normalize(s).split(' ').filter((w) => w.length >= 3);
+
+function skorLagu(c, query, index) {
+  const title = normalize(c.title);
+  const author = normalize(c.author);
+  const minta = VARIAN.test(query);
+  let sk = -index; // pertahankan urutan relevansi dari YouTube
+  if (/ topic$/.test(author)) sk += 40; // kanal otomatis "Artis - Topic" = rilisan resmi
+  if (/vevo$/.test(author.replace(/\s/g, ''))) sk += 25;
+  const qt = tokens(query);
+  if (tokens(c.author).some((w) => qt.includes(w))) sk += 15; // nama kanal = nama artis
+  if (/official (audio|video|music video|mv|lyric video|visualizer)/.test(title)) sk += 20;
+  if (!minta) {
+    if (VARIAN.test(c.title)) sk -= 40;
+    if (NOISE.test(c.title)) sk -= 40;
+    if ((c.durationMS || 0) > 9 * 60_000) sk -= 25; // kompilasi / loop berjam-jam
+  }
+  return sk;
+}
+
+function rankCandidates(list, query) {
+  return list
+    .map((c, i) => ({ c, sk: skorLagu(c, query, i) }))
+    .sort((a, b) => b.sk - a.sk)
+    .map((x) => x.c);
+}
+
+function barProgres(pos, dur, panjang = 16) {
+  if (!dur) return '';
+  const i = Math.min(panjang - 1, Math.max(0, Math.floor((pos / dur) * panjang)));
+  return '▬'.repeat(i) + '🔘' + '▬'.repeat(panjang - 1 - i);
+}
+// </PURE>
 
 // ---------------------------------------------------------------------
 //  Helper tampilan
 // ---------------------------------------------------------------------
 const clean = (text, max = 90) => String(text ?? '').replace(/[\[\]]/g, '').slice(0, max);
 const isUrl = (s) => typeof s === 'string' && /^https?:\/\//i.test(s);
-const trackLink = (t) => (isUrl(t.url) ? `[${clean(t.title)}](${t.url})` : `**${clean(t.title)}**`);
+const trackLink = (t) => (isUrl(t.info.uri) ? `[${clean(t.info.title)}](${t.info.uri})` : `**${clean(t.info.title)}**`);
 const baseEmbed = () => new EmbedBuilder().setColor(COLOR);
+const peminta = (u) => ({ id: u.id, username: u.username, avatar: u.displayAvatarURL() });
 
 function formatMs(ms) {
   const total = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
@@ -80,57 +132,50 @@ function say(message, text) {
   return message.reply({ embeds: [baseEmbed().setDescription(text)], allowedMentions: NO_PING });
 }
 
-function setRequester(embed, user) {
-  if (user) {
-    embed.setFooter({
-      text: `Requested by ${user.username}`,
-      iconURL: user.displayAvatarURL(),
-    });
+function setRequester(embed, req) {
+  if (req?.username) {
+    embed.setFooter({ text: `Requested by ${req.username}`, iconURL: req.avatar || undefined });
   }
   return embed;
 }
 
 function nowPlayingEmbed(track) {
   const e = baseEmbed().setDescription(
-    `Started playing ${trackLink(track)} by **${clean(track.author)}**`
+    `Started playing ${trackLink(track)} by **${clean(track.info.author)}**` +
+      (track.userData?.cadangan ? '\n*(versi SoundCloud)*' : '')
   );
-  if (isUrl(track.thumbnail)) e.setThumbnail(track.thumbnail);
-  return setRequester(e, track.requestedBy);
+  if (isUrl(track.info.artworkUrl)) e.setThumbnail(track.info.artworkUrl);
+  return setRequester(e, track.requester);
 }
 
-function addedEmbed(queue, track, user) {
-  const upcoming = queue.tracks.toArray();
-  let index = upcoming.findIndex((t) => t.id === track.id);
-  if (index === -1) index = upcoming.length;
-
+function addedEmbed(player, track, req, index) {
+  const upcoming = player.queue.tracks;
   let wait = 0;
-  if (queue.currentTrack) {
-    const played = Number(queue.node.streamTime) || 0;
-    wait += Math.max(0, (queue.currentTrack.durationMS || 0) - played);
+  if (player.queue.current) {
+    wait += Math.max(0, (player.queue.current.info.duration || 0) - (Number(player.position) || 0));
   }
-  for (let i = 0; i < index; i++) wait += upcoming[i].durationMS || 0;
+  for (let i = 0; i < index; i++) wait += upcoming[i]?.info?.duration || 0;
 
   const e = baseEmbed()
     .setAuthor({ name: 'Added Track' })
     .addFields(
       { name: 'Track', value: trackLink(track) },
       { name: 'Estimated time until played', value: formatMs(wait), inline: true },
-      { name: 'Track Length', value: String(track.duration || formatMs(track.durationMS)), inline: true },
+      { name: 'Track Length', value: formatMs(track.info.duration), inline: true },
       { name: 'Position in upcoming', value: index === 0 ? 'Next' : String(index + 1), inline: true },
       { name: 'Position in queue', value: String(index + 2), inline: true }
     );
-  if (isUrl(track.thumbnail)) e.setThumbnail(track.thumbnail);
-  return setRequester(e, user);
+  if (isUrl(track.info.artworkUrl)) e.setThumbnail(track.info.artworkUrl);
+  return setRequester(e, req);
 }
 
-function controls(queue) {
-  const paused = queue.node.isPaused();
-  const looping = queue.repeatMode !== QueueRepeatMode.OFF;
+function controls(player) {
+  const looping = player.repeatMode !== 'off';
   return new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId('mp:prev').setEmoji('⏮️').setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId('mp:toggle')
-      .setEmoji(paused ? '▶️' : '⏸️')
+      .setEmoji(player.paused ? '▶️' : '⏸️')
       .setStyle(ButtonStyle.Primary),
     new ButtonBuilder().setCustomId('mp:skip').setEmoji('⏭️').setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
@@ -142,329 +187,253 @@ function controls(queue) {
 }
 
 // ---------------------------------------------------------------------
-//  Pengaturan antrian (termasuk mode 24/7 dan kualitas audio)
+//  Lavalink
 // ---------------------------------------------------------------------
-function queueOptions(guildId, channel) {
-  const stay = mode247.has(guildId);
-  return {
-    metadata: { channel, nowPlaying: null },
-    volume: 100, // 70 terdengar jauh lebih pelan dibanding bot lain
-    selfDeaf: true,
-    // Equalizer/biquad/filter/resampler tidak dipakai: dimatikan supaya
-    // audio tidak diproses ekstra dan CPU lebih ringan
-    disableBiquad: true,
-    disableEqualizer: true,
-    disableFilterer: true,
-    disableResampler: true,
-    leaveOnEmpty: !stay,
-    leaveOnEnd: !stay,
-    leaveOnStop: !stay,
-    leaveOnEmptyCooldown: 60_000,
-    leaveOnEndCooldown: 60_000,
-  };
+if (LAVA_HOST && !LAVA_PASS) console.error('[lavalink] LAVALINK_PASSWORD kosong, musik dinonaktifkan.');
+
+// Autoplay: saat antrean habis, cari lagu lain dari artis yang sama
+async function autoPlay(player, last) {
+  if (!player.getData('autoplay') || !last) return;
+  const dipakai = new Set([last, ...player.queue.previous].map((t) => t.info.identifier));
+  const res = await player.search({ query: last.info.author, source: 'ytsearch' }, last.requester).catch(() => null);
+  const calon = (res?.tracks || []).filter(
+    (t) => !t.info.isStream && !dipakai.has(t.info.identifier) && t.info.duration < 9 * 60_000
+  );
+  const pilih = urutkan(calon, last.info.author)[0];
+  if (!pilih) return;
+  await player.queue.add(pilih);
+  await player.play();
 }
 
-function apply247(queue, stay) {
-  queue.options.leaveOnEmpty = !stay;
-  queue.options.leaveOnEnd = !stay;
-  queue.options.leaveOnStop = !stay;
-}
+const lava =
+  LAVA_HOST && LAVA_PASS
+    ? new LavalinkManager({
+        nodes: [
+          {
+            id: 'utama',
+            host: LAVA_HOST,
+            port: LAVA_PORT,
+            authorization: LAVA_PASS,
+            secure: LAVA_SECURE,
+            retryAmount: 50,
+            retryDelay: 10_000,
+            heartBeatInterval: 30_000,
+            enablePingOnStatsCheck: true,
+          },
+        ],
+        sendToShard: (guildId, payload) => client.guilds.cache.get(guildId)?.shard?.send(payload),
+        autoSkip: true,
+        catchLifeCycleRejections: true,
+        playerOptions: {
+          defaultSearchPlatform: 'ytsearch',
+          onDisconnect: { autoReconnect: true },
+          onEmptyQueue: { autoPlayFunction: autoPlay },
+        },
+        queueOptions: { maxPreviousTracks: 25 },
+      })
+    : null;
 
-// Bitrate encoder: minimal 96 kbps, naik sampai 128 kbps (batas library)
-// kalau voice channel-nya mengizinkan. Encoder dibuat ulang tiap lagu/seek,
-// jadi dipanggil ulang setiap kali.
-function targetBitrate(queue) {
-  return Math.min(128_000, Math.max(Number(queue.channel?.bitrate) || 0, 96_000));
-}
+client.on('raw', (d) => lava?.sendRawData(d));
 
-function tuneAudio(queue) {
-  const apply = () => {
-    try {
-      queue.node.setBitrate(targetBitrate(queue));
-    } catch (e) {
-      console.error('[bitrate]', e.message);
-    }
-  };
-  apply();
-  setTimeout(apply, 1500); // jaga-jaga encoder baru terpasang sesudahnya
-}
+const urutkan = (tracks, q) =>
+  rankCandidates(
+    tracks.map((t) => ({ title: t.info.title, author: t.info.author, durationMS: t.info.duration, t })),
+    q
+  ).map((x) => x.t);
 
-// ---------------------------------------------------------------------
-//  Logika pemilihan lagu (fungsi murni, mudah diuji)
-// ---------------------------------------------------------------------
-// <PURE>
-// Kata yang menandakan user memang mau versi tertentu (cover, remix, dst.)
-const VARIAN =
-  /\b(cover|covers|live|remix|mashup|instrumental|karaoke|acoustic|nightcore|slowed|reverb|sped\s?up|8d|bass\s?boosted|lyrics?|lirik|reaction|tutorial|piano|version|edit|loop|1\s?hour)\b/i;
-// Video yang hampir pasti bukan lagu aslinya
-const NOISE = /\b(tiktok|shorts|compilation|full album|reaction|review|karaoke|tutorial)\b/i;
+// Link Spotify/Apple Music tanpa kredensial LavaSrc: baca judul & artis dari halaman publik (lagu tunggal)
+const dekodeHtml = (t) =>
+  String(t || '').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>');
 
-const normalize = (s) =>
-  String(s || '')
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-const tokens = (s) => normalize(s).split(' ').filter((w) => w.length >= 3);
-const videoId = (url) => (String(url).match(/[?&]v=([\w-]{11})/) || [])[1] || String(url);
-
-// Hasil YouTube biasa: naikkan yang resmi, turunkan cover/remix/kompilasi
-function scoreYoutube(c, query, index) {
-  const title = normalize(c.title);
-  const author = normalize(c.author);
-  const minta = VARIAN.test(query);
-  let s = -index; // pertahankan urutan relevansi dari YouTube
-  if (/ topic$/.test(author)) s += 40; // kanal otomatis "Artis - Topic" = rilisan resmi
-  if (/vevo$/.test(author.replace(/\s/g, ''))) s += 25;
-  const qt = tokens(query);
-  if (tokens(c.author).some((w) => qt.includes(w))) s += 15; // nama kanal = nama artis
-  if (/official (audio|video|music video|mv|lyric video|visualizer)/.test(title)) s += 20;
-  if (!minta) {
-    if (VARIAN.test(c.title)) s -= 40;
-    if (NOISE.test(c.title)) s -= 40;
-    if ((c.durationMS || 0) > 9 * 60_000) s -= 25; // kompilasi / loop berjam-jam
-  }
-  return s;
-}
-
-function rankCandidates(list, query) {
-  return list
-    .map((c, i) => ({ c, s: scoreYoutube(c, query, i) }))
-    .sort((a, b) => b.s - a.s)
-    .map((x) => x.c);
-}
-
-// Item dari YouTube Music search (kategori Songs)
-function fromMusicItem(i) {
-  return {
-    source: 'ytmusic',
-    url: `https://www.youtube.com/watch?v=${i.id}`,
-    title: String(i.title || ''),
-    author:
-      (i.artists || []).map((a) => a.name).filter(Boolean).join(', ') || i.author?.name || '',
-    durationMS: (Number(i.duration?.seconds) || 0) * 1000,
-  };
-}
-
-// Untuk lagu dari Spotify/Apple Music: pilih kandidat yang durasinya paling cocok
-function pickByMeta(cands, item) {
-  const dur = Number(item.durationMS) || 0;
-  if (dur) {
-    const cocok = cands.filter((c) => c.durationMS && Math.abs(c.durationMS - dur) <= 5000);
-    if (cocok.length) return cocok[0];
-  }
-  return cands[0] || null;
-}
-// </PURE>
-
-// ---------------------------------------------------------------------
-//  Pencarian & pemutaran
-// ---------------------------------------------------------------------
-const STREAMING_LINK = /^https?:\/\/(open\.spotify\.com|spotify\.link|music\.apple\.com)\//i;
-
-function withTimeout(promise, ms, label) {
-  let timer;
-  const batas = new Promise((_, tolak) => {
-    timer = setTimeout(() => tolak(new Error(`${label} timeout`)), ms);
+async function metaDariLink(url) {
+  const spotify = /open\.spotify\.com\/(?:intl-[a-z-]+\/)?track\//i.test(url);
+  const apple = /music\.apple\.com\/.+(?:[?&]i=\d+|\/song\/)/i.test(url);
+  if (!spotify && !apple) return null;
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36',
+      'Accept-Language': 'en-US,en;q=0.9',
+    },
+    signal: AbortSignal.timeout(8000),
   });
-  return Promise.race([promise, batas]).finally(() => clearTimeout(timer));
-}
-
-function ytTube() {
-  return youtubeModule.getYoutubeiInstance?.() || YoutubeExtractorClass?.instance?.innerTube || null;
-}
-
-// Cari di YouTube Music, kategori Songs (rilisan resmi artis)
-async function musicSearch(query) {
-  const tube = ytTube();
-  if (!tube?.music) return [];
-  const res = await withTimeout(tube.music.search(query, { type: 'song' }), 8000, 'YT Music');
-  return (res.songs?.contents || []).filter((i) => i.id).slice(0, 8).map(fromMusicItem);
-}
-
-// Daftar kandidat: YT Music dulu, lalu YouTube biasa (diberi peringkat), SoundCloud paling akhir
-async function candidates(query, user, need = 1) {
-  const out = [];
-  const seen = new Set();
-  const add = (c) => {
-    const k = videoId(c.url);
-    if (!c.title || seen.has(k)) return;
-    seen.add(k);
-    out.push(c);
+  if (!res.ok) return null;
+  const html = await res.text();
+  const og = (prop) => {
+    const a = html.match(new RegExp(`<meta[^>]+property=["']og:${prop}["'][^>]+content=["']([^"']*)["']`, 'i'));
+    const b = html.match(new RegExp(`<meta[^>]+content=["']([^"']*)["'][^>]+property=["']og:${prop}["']`, 'i'));
+    return dekodeHtml((a || b || [])[1] || '');
   };
-
-  if (!VARIAN.test(query)) {
-    try {
-      (await musicSearch(query)).forEach(add);
-    } catch (e) {
-      console.error('[ytmusic]', e.message);
-    }
-  }
-
-  if (out.length < need) {
-    try {
-      const res = await player.search(query, { requestedBy: user, searchEngine: QueryType.YOUTUBE_SEARCH });
-      const list = res.tracks.map((t) => ({
-        source: 'youtube',
-        url: t.url,
-        title: t.title,
-        author: t.author,
-        durationMS: t.durationMS || 0,
-        track: t,
-      }));
-      rankCandidates(list, query).forEach(add);
-    } catch (e) {
-      console.error('[search:youtube]', e.message);
-    }
-  }
-
-  if (!out.length) {
-    try {
-      const res = await player.search(query, { requestedBy: user, searchEngine: QueryType.SOUNDCLOUD_SEARCH });
-      res.tracks.forEach((t) =>
-        add({ source: 'soundcloud', url: t.url, title: t.title, author: t.author, durationMS: t.durationMS || 0, track: t })
-      );
-    } catch (e) {
-      console.error('[search:soundcloud]', e.message);
-    }
-  }
-  return out;
+  const judul = og('title').replace(/\s*(?:on|-)\s*Apple Music$/i, '').replace(/\s*\|\s*Spotify$/i, '').trim();
+  if (!judul) return null;
+  if (spotify) return `${og('description').split('·')[0].trim()} ${judul}`.trim();
+  return judul.replace(/\s+-\s+(?:Single|EP|Song)\b/i, '').replace(/\s+by\s+/i, ' ');
 }
 
-// Ubah kandidat jadi Track yang siap diputar
-async function toTrack(cand, user) {
-  if (cand.track) return cand.track;
-  const res = await player.search(cand.url, { requestedBy: user });
-  if (!res.tracks.length) throw new Error('Lagu tidak bisa dimuat.');
-  return res.tracks[0];
-}
-
-async function findAudioFor(item, user) {
-  const q = `${item.author || ''} ${item.title}`.trim();
-  return pickByMeta(await candidates(q, user, 3), item);
-}
-
-// Baca judul/artis dari link Spotify/Apple Music, lalu putar versi resminya dari YouTube Music
-async function playStreamingLink(message, voiceChannel, url, guildId) {
-  const meta = await player.search(url, { requestedBy: message.author });
-  const items = meta.tracks.slice(0, 20);
-  if (!items.length) throw new Error('Link tidak bisa dibaca. Pastikan link lagu/playlist-nya publik.');
-
-  const resolve = async (item) => {
+// Daftar kandidat dari teks: YouTube (diberi peringkat), kalau kosong SoundCloud.
+// target = player atau node Lavalink (keduanya punya search()).
+async function kandidat(target, query, user) {
+  for (const src of ['ytsearch', 'scsearch']) {
     try {
-      const c = await findAudioFor(item, message.author);
-      return c ? await toTrack(c, message.author) : null;
+      const res = await target.search({ query, source: src }, user);
+      const tracks = (res.tracks || []).filter((t) => !t.info.isStream);
+      if (tracks.length) return src === 'ytsearch' ? urutkan(tracks, query) : tracks;
     } catch (e) {
-      console.error('[map]', e.message);
-      return null;
-    }
-  };
-
-  let added = 0;
-  let idx = 0;
-  // Lagu pertama dicari berurutan supaya cepat mulai diputar
-  for (; idx < items.length && !added; idx++) {
-    const t = await resolve(items[idx]);
-    if (t) {
-      await player.play(voiceChannel, t, {
-        requestedBy: message.author,
-        nodeOptions: queueOptions(guildId, message.channel),
-      });
-      added++;
+      console.error(`[musik] ${src}:`, e.message);
     }
   }
-  // Sisanya dicari 4 sekaligus
-  for (let i = idx; i < items.length; i += 4) {
-    const batch = await Promise.all(items.slice(i, i + 4).map(resolve));
-    const q = useQueue(guildId);
-    if (!q) break;
-    for (const t of batch) {
-      if (t) {
-        q.addTrack(t);
-        added++;
+  return [];
+}
+
+// Cari lagu: link -> langsung ke Lavalink (cadangan: baca halaman); teks -> kandidat teratas
+async function cariLagu(target, query, user) {
+  let q = query;
+  if (isUrl(q)) {
+    try {
+      const res = await target.search({ query: q }, user);
+      if (res.loadType !== 'error' && res.tracks?.length) {
+        return {
+          tracks: res.loadType === 'search' ? [res.tracks[0]] : res.tracks.slice(0, 100),
+          playlist: res.loadType === 'playlist' ? res.playlist : null,
+        };
       }
-    }
-  }
-  if (!added) throw new Error('Audio untuk lagu itu tidak ditemukan.');
-  return added;
-}
-
-async function playQuery(message, voiceChannel, query) {
-  const opts = {
-    requestedBy: message.author,
-    nodeOptions: queueOptions(message.guild.id, message.channel),
-  };
-  // Link (YouTube, SoundCloud, playlist, dll.) langsung diputar apa adanya
-  if (isUrl(query)) return player.play(voiceChannel, query, opts);
-
-  const cands = await candidates(query, message.author, 3);
-  if (!cands.length) throw new Error('Lagu tidak ditemukan. Coba tambahkan nama artis.');
-  let lastErr;
-  for (const c of cands.slice(0, 3)) {
-    try {
-      const track = await toTrack(c, message.author);
-      return await player.play(voiceChannel, track, opts);
     } catch (e) {
-      lastErr = e;
-      console.error('[play]', e.message);
+      console.error('[musik] link:', e.message);
     }
+    const alt = await metaDariLink(q).catch(() => null);
+    if (!alt) return null;
+    q = alt;
   }
-  throw lastErr;
+  const [terbaik] = await kandidat(target, q, user);
+  return terbaik ? { tracks: [terbaik], playlist: null } : null;
 }
 
-async function announceAdded(message, result) {
-  const { track, queue, searchResult } = result;
-  if (searchResult?.playlist) {
-    const e = baseEmbed()
-      .setAuthor({ name: 'Added Playlist' })
-      .setDescription(`**${clean(searchResult.playlist.title)}** — ${searchResult.tracks.length} tracks`);
-    return message.reply({ embeds: [setRequester(e, message.author)], allowedMentions: NO_PING });
+// Lagu gagal diputar (mis. YouTube memblokir) -> coba versi SoundCloud
+async function cobaCadangan(player, track) {
+  try {
+    if (!track?.info || track.userData?.cadangan) return;
+    const q = `${track.info.title} ${track.info.author}`.replace(/[\[\]()]/g, ' ').slice(0, 100);
+    const res = await player.search({ query: q, source: 'scsearch' }, track.requester);
+    const cands = (res.tracks || []).filter((t) => !t.info.isStream);
+    const pilih = cands.find((t) => Math.abs(t.info.duration - track.info.duration) <= 8000) || cands[0];
+    const ch = client.channels.cache.get(player.textChannelId);
+    if (!pilih) {
+      return void ch?.send({
+        embeds: [baseEmbed().setDescription(`⚠️ Gagal memutar **${clean(track.info.title)}** dan tidak ada cadangannya.`)],
+      }).catch(() => {});
+    }
+    pilih.userData = { ...(pilih.userData || {}), cadangan: true };
+    await player.queue.add(pilih, 0);
+    if (!player.playing && !player.paused) await player.play();
+    ch?.send({
+      embeds: [baseEmbed().setDescription(`⚠️ **${clean(track.info.title)}** gagal dari sumber utama, memakai versi SoundCloud.`)],
+    }).catch(() => {});
+  } catch (e) {
+    console.error('[musik] cadangan:', e.message);
   }
-  // Kalau lagu langsung diputar, embed "Started playing" dikirim oleh event playerStart
-  if (queue.currentTrack && queue.currentTrack.id === track.id) return;
-  return message.reply({
-    embeds: [addedEmbed(queue, track, message.author)],
-    allowedMentions: NO_PING,
-  });
 }
+
+// ---------------------------------------------------------------------
+//  Keluar otomatis saat sepi (kecuali mode 24/7)
+// ---------------------------------------------------------------------
+const timerKeluar = new Map(); // guildId -> { t, alasan }
+
+function batalKeluar(guildId) {
+  const x = timerKeluar.get(guildId);
+  if (x) clearTimeout(x.t);
+  timerKeluar.delete(guildId);
+}
+
+function jumlahManusia(guildId) {
+  const p = lava?.getPlayer(guildId);
+  const ch = p && client.guilds.cache.get(guildId)?.channels.cache.get(p.voiceChannelId);
+  return ch?.members ? ch.members.filter((m) => !m.user.bot).size : 0;
+}
+
+function jadwalKeluar(guildId, alasan) {
+  batalKeluar(guildId);
+  if (mode247.has(guildId)) return;
+  const t = setTimeout(() => {
+    timerKeluar.delete(guildId);
+    const p = lava?.getPlayer(guildId);
+    if (!p || mode247.has(guildId)) return;
+    if (alasan === 'habis' && (p.queue.current || p.playing)) return;
+    if (alasan === 'kosong' && jumlahManusia(guildId) > 0) return;
+    p.destroy(alasan).catch(() => {});
+  }, 60_000);
+  timerKeluar.set(guildId, { t, alasan });
+}
+
+client.on(Events.VoiceStateUpdate, (_lama, baru) => {
+  const gid = baru.guild.id;
+  if (!lava?.getPlayer(gid)) return;
+  if (jumlahManusia(gid) === 0) jadwalKeluar(gid, 'kosong');
+  else if (timerKeluar.get(gid)?.alasan === 'kosong') batalKeluar(gid);
+});
 
 // ---------------------------------------------------------------------
 //  Event player
 // ---------------------------------------------------------------------
-player.events.on('playerStart', async (queue, track) => {
-  const meta = queue.metadata || {};
-  tuneAudio(queue);
-  try {
-    if (meta.nowPlaying) meta.nowPlaying.delete().catch(() => {});
-    meta.nowPlaying = await meta.channel.send({
-      embeds: [nowPlayingEmbed(track)],
-      components: [controls(queue)],
-    });
-  } catch (e) {
-    console.error('[playerStart]', e.message);
-  }
-});
-
-function removeButtons(queue) {
-  queue.metadata?.nowPlaying?.edit({ components: [] }).catch(() => {});
+function hapusTombol(guildId) {
+  const msg = nowPlayingMsg.get(guildId);
+  nowPlayingMsg.delete(guildId);
+  msg?.edit({ components: [] }).catch(() => {});
 }
-player.events.on('emptyQueue', removeButtons);
-player.events.on('disconnect', removeButtons);
 
-player.events.on('playerError', (queue, error, track) => {
-  console.error('[playerError]', error);
-  queue.metadata?.channel
-    ?.send({
-      embeds: [baseEmbed().setDescription(`⚠️ Gagal memutar **${clean(track?.title ?? 'lagu ini')}**.`)],
-    })
-    .catch(() => {});
-});
+if (lava) {
+  lava.nodeManager.on('connect', (n) => console.log(`[lavalink] node ${n.id} tersambung`));
+  lava.nodeManager.on('disconnect', (n) => console.warn(`[lavalink] node ${n.id} terputus`));
+  lava.nodeManager.on('error', (n, e) => console.error(`[lavalink] node ${n.id} error:`, e?.message || e));
 
-player.events.on('error', (queue, error) => {
-  console.error('[queueError]', error);
-});
+  lava.on('trackStart', async (player, track) => {
+    if (!track) return;
+    batalKeluar(player.guildId);
+    try {
+      nowPlayingMsg.get(player.guildId)?.delete().catch(() => {});
+      const ch = client.channels.cache.get(player.textChannelId);
+      if (!ch) return;
+      nowPlayingMsg.set(
+        player.guildId,
+        await ch.send({ embeds: [nowPlayingEmbed(track)], components: [controls(player)] })
+      );
+    } catch (e) {
+      console.error('[trackStart]', e.message);
+    }
+  });
+
+  lava.on('trackError', (player, track, payload) => {
+    console.error('[lavalink] trackError:', payload?.exception?.message || payload?.error);
+    cobaCadangan(player, track);
+  });
+  lava.on('trackStuck', (player, track) => cobaCadangan(player, track));
+
+  lava.on('queueEnd', (player) => {
+    hapusTombol(player.guildId);
+    jadwalKeluar(player.guildId, 'habis');
+  });
+  lava.on('playerDestroy', (player) => {
+    hapusTombol(player.guildId);
+    batalKeluar(player.guildId);
+  });
+}
+
+// ---------------------------------------------------------------------
+//  Aksi bersama (dipakai perintah dan tombol)
+// ---------------------------------------------------------------------
+async function lewati(player) {
+  if (player.queue.tracks.length) await player.skip();
+  else await player.stopPlaying(true, false);
+}
+
+// Kembali ke lagu sebelumnya; lagu yang sedang jalan dimainkan lagi sesudahnya
+async function kembali(player) {
+  const prev = await player.queue.shiftPrevious();
+  if (!prev) return false;
+  const cur = player.queue.current;
+  await player.queue.add(prev, 0);
+  if (cur) await player.queue.add(cur, 1);
+  await player.skip();
+  return true;
+}
 
 // ---------------------------------------------------------------------
 //  Tombol di bawah "Started playing"
@@ -472,15 +441,15 @@ player.events.on('error', (queue, error) => {
 client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isButton() || !interaction.customId.startsWith('mp:')) return;
 
-  const queue = useQueue(interaction.guildId);
+  const player = lava?.getPlayer(interaction.guildId);
   const voice = interaction.member?.voice?.channel;
-  if (!queue || !queue.currentTrack) {
-    return interaction.reply({ content: 'Tidak ada lagu yang sedang diputar.', flags: 64 });
+  if (!player || !player.queue.current) {
+    return interaction.reply({ content: 'Tidak ada lagu yang sedang diputar.', flags: MessageFlags.Ephemeral });
   }
-  if (!voice || voice.id !== queue.channel?.id) {
+  if (!voice || voice.id !== player.voiceChannelId) {
     return interaction.reply({
       content: 'Kamu harus berada di voice channel yang sama dengan bot.',
-      flags: 64,
+      flags: MessageFlags.Ephemeral,
     });
   }
 
@@ -488,30 +457,24 @@ client.on(Events.InteractionCreate, async (interaction) => {
     await interaction.deferUpdate();
     switch (interaction.customId.slice(3)) {
       case 'toggle':
-        if (queue.node.isPaused()) queue.node.resume();
-        else queue.node.pause();
-        await interaction.message.edit({ components: [controls(queue)] });
+        if (player.paused) await player.resume();
+        else await player.pause();
+        await interaction.message.edit({ components: [controls(player)] });
         break;
       case 'skip':
-        queue.node.skip();
+        await lewati(player);
         break;
       case 'prev':
-        if (queue.history.isEmpty()) {
-          await interaction.followUp({ content: 'Tidak ada lagu sebelumnya.', flags: 64 });
-        } else {
-          await queue.history.previous();
+        if (!(await kembali(player))) {
+          await interaction.followUp({ content: 'Tidak ada lagu sebelumnya.', flags: MessageFlags.Ephemeral });
         }
         break;
       case 'loop':
-        queue.setRepeatMode(
-          queue.repeatMode === QueueRepeatMode.OFF ? QueueRepeatMode.TRACK : QueueRepeatMode.OFF
-        );
-        await interaction.message.edit({ components: [controls(queue)] });
+        await player.setRepeatMode(player.repeatMode === 'off' ? 'track' : 'off');
+        await interaction.message.edit({ components: [controls(player)] });
         break;
       case 'stop':
-        queue.tracks.clear();
-        queue.node.stop();
-        await interaction.message.edit({ components: [] });
+        await player.destroy('stop');
         break;
     }
   } catch (e) {
@@ -532,8 +495,21 @@ client.on(Events.MessageCreate, async (message) => {
 
   const guildId = message.guild.id;
   const voiceChannel = message.member?.voice?.channel;
-  const queue = useQueue(guildId);
   const isAdmin = message.member?.permissions.has(PermissionFlagsBits.ManageGuild);
+
+  if (command === 'ping') {
+    const sent = Date.now() - message.createdTimestamp;
+    return say(message, `🏓 Pong! Latency: **${sent}ms** · API: **${Math.max(0, client.ws.ping)}ms**`);
+  }
+
+  if (!lava) {
+    return say(message, 'Musik belum aktif. Admin perlu mengisi `LAVALINK_HOST` dan `LAVALINK_PASSWORD` di Railway.');
+  }
+  if (!lava.useable && command !== 'diag' && command !== 'help' && command !== 'h') {
+    return say(message, 'Server musik sedang bangun atau tidak tersambung. Coba lagi sebentar ya.');
+  }
+
+  let player = lava.getPlayer(guildId);
 
   // Pastikan user ada di voice channel (dan sama dengan bot, jika bot sedang aktif)
   const checkVoice = () => {
@@ -541,10 +517,11 @@ client.on(Events.MessageCreate, async (message) => {
       say(message, 'Masuk ke voice channel dulu ya.');
       return false;
     }
-    if (queue?.channel && queue.channel.id !== voiceChannel.id) {
+    if (player && player.voiceChannelId !== voiceChannel.id) {
+      const nama = message.guild.channels.cache.get(player.voiceChannelId)?.name ?? 'channel lain';
       say(
         message,
-        `Bot sedang di **${queue.channel.name}**, sedangkan kamu di **${voiceChannel.name}**. Pindah ke channel yang sama, atau ketik \`${PREFIX}leave\` dulu.`
+        `Bot sedang di **${nama}**, sedangkan kamu di **${voiceChannel.name}**. Pindah ke channel yang sama, atau ketik \`${PREFIX}leave\` dulu.`
       );
       return false;
     }
@@ -553,59 +530,87 @@ client.on(Events.MessageCreate, async (message) => {
 
   // Pastikan ada lagu yang sedang diputar
   const checkPlaying = () => {
-    if (!queue || !queue.currentTrack) {
+    if (!player || !player.queue.current) {
       say(message, 'Tidak ada lagu yang sedang diputar.');
       return false;
     }
     return true;
   };
 
+  // Buat player + masuk voice kalau belum ada
+  const siapkanPlayer = async () => {
+    if (!player) {
+      player = lava.createPlayer({
+        guildId,
+        voiceChannelId: voiceChannel.id,
+        textChannelId: message.channelId,
+        selfDeaf: true,
+        volume: 100,
+      });
+    }
+    if (!player.connected) await player.connect();
+    return player;
+  };
+
   try {
     switch (command) {
-      // ----- Dasar -----
-      case 'ping': {
-        const sent = Date.now() - message.createdTimestamp;
-        return say(message, `🏓 Pong! Latency: **${sent}ms** · API: **${Math.max(0, client.ws.ping)}ms**`);
-      }
-
+      // ----- Memutar -----
       case 'play':
       case 'p': {
         if (!checkVoice()) return;
-        const query = args.join(' ');
+        const query = args.join(' ').trim();
         if (!query) return say(message, `Contoh: \`${PREFIX}play judul lagu atau link\``);
-        if (STREAMING_LINK.test(query)) {
-          const n = await playStreamingLink(message, voiceChannel, query, guildId);
-          return say(message, `✅ ${n} lagu ditambahkan dari link itu (audionya dicari di YouTube Music).`);
+        await message.channel.sendTyping().catch(() => {});
+
+        const baru = !player;
+        await siapkanPlayer();
+        const hasil = await cariLagu(player, query, peminta(message.author));
+        if (!hasil) {
+          if (baru) await player.destroy('tidak ada hasil');
+          return say(message, '❌ Lagu tidak ditemukan atau gagal dimuat. Coba tambahkan nama artis, atau pakai link lain.');
         }
-        const result = await playQuery(message, voiceChannel, query);
-        return announceAdded(message, result);
+
+        const sedangMain = !!player.queue.current;
+        const antre = player.queue.tracks.length;
+        await player.queue.add(hasil.tracks);
+        if (!player.playing && !player.paused) await player.play();
+
+        if (hasil.playlist) {
+          const e = baseEmbed()
+            .setAuthor({ name: 'Added Playlist' })
+            .setDescription(`**${clean(hasil.playlist.name)}** — ${hasil.tracks.length} tracks`);
+          return message.reply({ embeds: [setRequester(e, peminta(message.author))], allowedMentions: NO_PING });
+        }
+        // Kalau lagu langsung diputar, embed "Started playing" dikirim oleh event trackStart
+        if (!sedangMain) return;
+        return message.reply({
+          embeds: [addedEmbed(player, hasil.tracks[0], peminta(message.author), antre)],
+          allowedMentions: NO_PING,
+        });
       }
 
       case 'search':
       case 'find': {
         if (!checkVoice()) return;
-        const query = args.join(' ');
+        const query = args.join(' ').trim();
         if (!query) return say(message, `Contoh: \`${PREFIX}search joji glimpse of us\``);
-        const tracks = (await candidates(query, message.author, 5)).slice(0, 5);
+        const target = player || lava.nodeManager.leastUsedNodes()[0];
+        const tracks = (await kandidat(target, query, peminta(message.author))).slice(0, 5);
         if (!tracks.length) return say(message, 'Tidak ada hasil.');
         const list = tracks
-          .map(
-            (t, i) =>
-              `**${i + 1}.** ${t.source === 'ytmusic' ? '✅ ' : ''}[${clean(t.title)}](${t.url}) — ${clean(t.author, 40)} (${formatMs(t.durationMS)})`
-          )
+          .map((t, i) => `**${i + 1}.** ${trackLink(t)} — ${clean(t.info.author, 40)} (${formatMs(t.info.duration)})`)
           .join('\n');
         await message.reply({
           embeds: [
             baseEmbed()
               .setAuthor({ name: 'Search Results' })
               .setDescription(list)
-              .setFooter({ text: `✅ = rilisan resmi · Balas angka 1-${tracks.length} dalam 30 detik, atau ketik "batal"` }),
+              .setFooter({ text: `Balas dengan angka 1-${tracks.length} dalam 30 detik, atau ketik "batal"` }),
           ],
           allowedMentions: NO_PING,
         });
         const collected = await message.channel.awaitMessages({
-          filter: (m) =>
-            m.author.id === message.author.id && /^([1-5]|batal)$/i.test(m.content.trim()),
+          filter: (m) => m.author.id === message.author.id && /^([1-5]|batal)$/i.test(m.content.trim()),
           max: 1,
           time: 30_000,
         });
@@ -615,29 +620,34 @@ client.on(Events.MessageCreate, async (message) => {
         if (text === 'batal') return say(message, 'Dibatalkan.');
         const chosen = tracks[parseInt(text, 10) - 1];
         if (!chosen) return say(message, 'Nomor tidak valid.');
-        const track = await toTrack(chosen, message.author);
-        const result = await player.play(voiceChannel, track, {
-          requestedBy: message.author,
-          nodeOptions: queueOptions(guildId, message.channel),
+
+        player = lava.getPlayer(guildId); // bisa berubah selama menunggu balasan
+        if (!checkVoice()) return;
+        await siapkanPlayer();
+        const sedangMain = !!player.queue.current;
+        const antre = player.queue.tracks.length;
+        await player.queue.add(chosen);
+        if (!player.playing && !player.paused) await player.play();
+        if (!sedangMain) return;
+        return message.reply({
+          embeds: [addedEmbed(player, chosen, peminta(message.author), antre)],
+          allowedMentions: NO_PING,
         });
-        return announceAdded(message, result);
       }
 
       case 'join':
       case 'j': {
         if (!checkVoice()) return;
-        let q = queue;
-        if (!q) q = player.nodes.create(message.guild, queueOptions(guildId, message.channel));
-        if (!q.dispatcher) await q.connect(voiceChannel);
+        await siapkanPlayer();
         return say(message, `✅ Bergabung ke **${voiceChannel.name}**.`);
       }
 
       case 'leave':
       case 'dc':
       case 'disconnect':
-        if (!checkVoice() || !queue) return;
+        if (!checkVoice() || !player) return;
         mode247.delete(guildId);
-        queue.delete();
+        await player.destroy('leave');
         return say(message, '👋 Keluar dari voice channel.');
 
       // ----- Kontrol pemutaran -----
@@ -645,41 +655,39 @@ client.on(Events.MessageCreate, async (message) => {
       case 's':
       case 'next': {
         if (!checkVoice() || !checkPlaying()) return;
-        const skipped = queue.currentTrack;
-        queue.node.skip();
-        return say(message, `⏭️ Skipped **${clean(skipped.title)}**`);
+        const skipped = player.queue.current;
+        await lewati(player);
+        return say(message, `⏭️ Skipped **${clean(skipped.info.title)}**`);
       }
 
       case 'previous':
       case 'back':
       case 'prev':
-        if (!checkVoice() || !queue) return;
-        if (queue.history.isEmpty()) return say(message, 'Tidak ada lagu sebelumnya.');
-        await queue.history.previous();
+        if (!checkVoice() || !player) return;
+        if (!(await kembali(player))) return say(message, 'Tidak ada lagu sebelumnya.');
         return say(message, '⏮️ Memutar lagu sebelumnya.');
 
       case 'pause':
         if (!checkVoice() || !checkPlaying()) return;
-        queue.node.pause();
+        await player.pause();
         return say(message, '⏸️ Dijeda.');
 
       case 'resume':
         if (!checkVoice() || !checkPlaying()) return;
-        queue.node.resume();
+        await player.resume();
         return say(message, '▶️ Dilanjutkan.');
 
       case 'stop':
-        if (!checkVoice() || !queue) return;
-        queue.tracks.clear();
-        queue.node.stop();
+        if (!checkVoice() || !player) return;
+        await player.queue.splice(0, player.queue.tracks.length);
+        await player.stopPlaying(true, false);
         return say(message, '⏹️ Dihentikan dan antrian dikosongkan.');
 
       case 'seek': {
         if (!checkVoice() || !checkPlaying()) return;
         const ms = parseTime(args[0]);
         if (ms === null) return say(message, `Contoh: \`${PREFIX}seek 1:30\` atau \`${PREFIX}seek 90\``);
-        await queue.node.seek(ms);
-        tuneAudio(queue);
+        await player.seek(ms);
         return say(message, `⏩ Loncat ke **${formatMs(ms)}**.`);
       }
 
@@ -690,62 +698,52 @@ client.on(Events.MessageCreate, async (message) => {
         if (!checkVoice() || !checkPlaying()) return;
         const step = (parseInt(args[0], 10) || 10) * 1000;
         const sign = command === 'forward' || command === 'ff' ? 1 : -1;
-        const target = Math.max(0, (Number(queue.node.streamTime) || 0) + sign * step);
-        await queue.node.seek(target);
-        tuneAudio(queue);
+        const target = Math.max(0, (Number(player.position) || 0) + sign * step);
+        await player.seek(target);
         return say(message, `${sign > 0 ? '⏩' : '⏪'} Sekarang di **${formatMs(target)}**.`);
       }
 
       case 'volume':
       case 'vol': {
-        if (!checkVoice() || !queue) return;
-        if (!args[0]) return say(message, `🔊 Volume sekarang: **${queue.node.volume}%**`);
+        if (!checkVoice() || !player) return;
+        if (!args[0]) return say(message, `🔊 Volume sekarang: **${player.volume}%**`);
         const vol = parseInt(args[0], 10);
         if (Number.isNaN(vol) || vol < 1 || vol > 100) {
           return say(message, `Contoh: \`${PREFIX}volume 50\` (1-100)`);
         }
-        queue.node.setVolume(vol);
+        await player.setVolume(vol);
         return say(message, `🔊 Volume: **${vol}%**`);
       }
 
       case 'loop':
       case 'repeat': {
-        if (!checkVoice() || !queue) return;
-        const modes = {
-          off: QueueRepeatMode.OFF,
-          track: QueueRepeatMode.TRACK,
-          song: QueueRepeatMode.TRACK,
-          queue: QueueRepeatMode.QUEUE,
-          all: QueueRepeatMode.QUEUE,
-          autoplay: QueueRepeatMode.AUTOPLAY,
-        };
+        if (!checkVoice() || !player) return;
+        const modes = { off: 'off', track: 'track', song: 'track', queue: 'queue', all: 'queue' };
         const mode = (args[0] || '').toLowerCase();
         if (!args[0]) {
-          const next = queue.repeatMode === QueueRepeatMode.OFF ? QueueRepeatMode.TRACK : QueueRepeatMode.OFF;
-          queue.setRepeatMode(next);
-          return say(message, next === QueueRepeatMode.OFF ? '🔁 Loop dimatikan.' : '🔂 Mengulang lagu ini.');
+          const next = player.repeatMode === 'off' ? 'track' : 'off';
+          await player.setRepeatMode(next);
+          return say(message, next === 'off' ? '🔁 Loop dimatikan.' : '🔂 Mengulang lagu ini.');
         }
-        if (!(mode in modes)) {
-          return say(message, `Pilihan: \`${PREFIX}loop off | track | queue | autoplay\``);
-        }
-        queue.setRepeatMode(modes[mode]);
-        return say(message, `🔁 Loop: **${mode}**`);
+        if (!(mode in modes)) return say(message, `Pilihan: \`${PREFIX}loop off | track | queue\``);
+        await player.setRepeatMode(modes[mode]);
+        return say(message, `🔁 Loop: **${modes[mode]}**`);
       }
 
       case 'autoplay':
-        if (!checkVoice() || !queue) return;
-        if (queue.repeatMode === QueueRepeatMode.AUTOPLAY) {
-          queue.setRepeatMode(QueueRepeatMode.OFF);
+        if (!checkVoice() || !player) return;
+        if (player.getData('autoplay')) {
+          player.setData('autoplay', false);
           return say(message, 'Autoplay dimatikan.');
         }
-        queue.setRepeatMode(QueueRepeatMode.AUTOPLAY);
-        return say(message, 'Autoplay aktif. Bot akan memutar lagu serupa setelah antrian habis.');
+        player.setData('autoplay', true);
+        return say(message, 'Autoplay aktif. Bot akan memutar lagu lain dari artis yang sama setelah antrian habis.');
 
       // ----- Antrian -----
       case 'queue':
       case 'q': {
         if (!checkPlaying()) return;
-        const tracks = queue.tracks.toArray();
+        const tracks = player.queue.tracks;
         const perPage = 10;
         const pages = Math.max(1, Math.ceil(tracks.length / perPage));
         const page = Math.min(Math.max(parseInt(args[0], 10) || 1, 1), pages);
@@ -753,12 +751,12 @@ client.on(Events.MessageCreate, async (message) => {
         const list =
           tracks
             .slice(start, start + perPage)
-            .map((t, i) => `**${start + i + 1}.** ${trackLink(t)} — ${t.duration}`)
+            .map((t, i) => `**${start + i + 1}.** ${trackLink(t)} — ${formatMs(t.info.duration)}`)
             .join('\n') || 'Tidak ada lagu berikutnya.';
-        const total = formatMs(tracks.reduce((sum, t) => sum + (t.durationMS || 0), 0));
+        const total = formatMs(tracks.reduce((sum, t) => sum + (t.info.duration || 0), 0));
         const e = baseEmbed()
           .setAuthor({ name: 'Queue' })
-          .setDescription(`**Now playing**\n${trackLink(queue.currentTrack)}\n\n**Up next**\n${list}`)
+          .setDescription(`**Now playing**\n${trackLink(player.queue.current)}\n\n**Up next**\n${list}`)
           .setFooter({ text: `Page ${page}/${pages} · ${tracks.length} tracks · ${total}` });
         return message.reply({ embeds: [e], allowedMentions: NO_PING });
       }
@@ -766,90 +764,73 @@ client.on(Events.MessageCreate, async (message) => {
       case 'nowplaying':
       case 'np': {
         if (!checkPlaying()) return;
-        const t = queue.currentTrack;
-        const bar = queue.node.createProgressBar() || '';
+        const t = player.queue.current;
+        const pos = Number(player.position) || 0;
         const e = baseEmbed()
           .setAuthor({ name: 'Now Playing' })
-          .setDescription(`${trackLink(t)} by **${clean(t.author)}**\n\n${bar}`);
-        if (isUrl(t.thumbnail)) e.setThumbnail(t.thumbnail);
-        return message.reply({ embeds: [setRequester(e, t.requestedBy)], allowedMentions: NO_PING });
+          .setDescription(
+            `${trackLink(t)} by **${clean(t.info.author)}**\n\n${barProgres(pos, t.info.duration)}\n${formatMs(pos)} / ${formatMs(t.info.duration)}`
+          );
+        if (isUrl(t.info.artworkUrl)) e.setThumbnail(t.info.artworkUrl);
+        return message.reply({ embeds: [setRequester(e, t.requester)], allowedMentions: NO_PING });
       }
 
       case 'shuffle':
-        if (!checkVoice() || !queue) return;
-        queue.tracks.shuffle();
+        if (!checkVoice() || !player) return;
+        if (player.queue.tracks.length < 2) return say(message, 'Antrian kurang dari 2 lagu.');
+        await player.queue.shuffle();
         return say(message, '🔀 Antrian diacak.');
 
       case 'clear':
-        if (!checkVoice() || !queue) return;
-        queue.tracks.clear();
+        if (!checkVoice() || !player) return;
+        await player.queue.splice(0, player.queue.tracks.length);
         return say(message, '🧹 Antrian dikosongkan (lagu yang sedang diputar tetap jalan).');
 
       case 'remove': {
-        if (!checkVoice() || !queue) return;
+        if (!checkVoice() || !player) return;
         const n = parseInt(args[0], 10);
-        const target = queue.tracks.toArray()[n - 1];
+        const target = player.queue.tracks[n - 1];
         if (!target) return say(message, `Contoh: \`${PREFIX}remove 3\` (nomor sesuai \`${PREFIX}queue\`)`);
-        queue.removeTrack(target);
-        return say(message, `🗑️ Dihapus: **${clean(target.title)}**`);
+        await player.queue.splice(n - 1, 1);
+        return say(message, `🗑️ Dihapus: **${clean(target.info.title)}**`);
       }
 
       case 'move': {
-        if (!checkVoice() || !queue) return;
+        if (!checkVoice() || !player) return;
         const from = parseInt(args[0], 10);
         const to = parseInt(args[1], 10);
-        const target = queue.tracks.toArray()[from - 1];
+        const target = player.queue.tracks[from - 1];
         if (!target || !to || to < 1) {
           return say(message, `Contoh: \`${PREFIX}move 5 1\` (pindahkan lagu nomor 5 ke urutan 1)`);
         }
-        queue.moveTrack(target, to - 1);
-        return say(message, `↕️ **${clean(target.title)}** dipindah ke urutan ${to}.`);
+        await player.queue.splice(from - 1, 1);
+        await player.queue.add(target, to - 1);
+        return say(message, `↕️ **${clean(target.info.title)}** dipindah ke urutan ${to}.`);
       }
 
       case 'skipto':
       case 'jump': {
-        if (!checkVoice() || !queue) return;
+        if (!checkVoice() || !player) return;
         const n = parseInt(args[0], 10);
-        const target = queue.tracks.toArray()[n - 1];
+        const target = player.queue.tracks[n - 1];
         if (!target) return say(message, `Contoh: \`${PREFIX}skipto 3\` (nomor sesuai \`${PREFIX}queue\`)`);
-        const jump = queue.node.jump || queue.node.skipTo;
-        jump.call(queue.node, target);
-        return say(message, `⏭️ Loncat ke **${clean(target.title)}**.`);
+        await player.skip(n);
+        return say(message, `⏭️ Loncat ke **${clean(target.info.title)}**.`);
       }
 
       // ----- 24/7 -----
       case '247': {
         if (!voiceChannel) return say(message, 'Masuk ke voice channel dulu ya.');
+        if (!checkVoice()) return;
         if (mode247.has(guildId)) {
           mode247.delete(guildId);
-          if (queue) apply247(queue, false);
+          if (player && !player.queue.current) jadwalKeluar(guildId, 'habis');
           return say(message, 'Mode 24/7 **dimatikan**. Bot akan keluar kalau sudah sepi.');
         }
         mode247.add(guildId);
-        let q = queue;
-        if (!q) q = player.nodes.create(message.guild, queueOptions(guildId, message.channel));
-        else apply247(q, true);
-        if (!q.dispatcher) await q.connect(voiceChannel);
+        batalKeluar(guildId);
+        await siapkanPlayer();
         return say(message, '✅ Mode 24/7 **aktif**. Bot akan tetap berada di voice channel.');
-      }
-
-      // ----- Kualitas suara -----
-      case 'hq': {
-        if (!voiceChannel) return say(message, 'Masuk ke voice channel dulu ya.');
-        if (!message.member.permissions.has(PermissionFlagsBits.ManageChannels)) {
-          return say(message, 'Kamu butuh izin **Manage Channels** untuk ini.');
-        }
-        const max = message.guild.maximumBitrate;
-        if (voiceChannel.bitrate >= max) {
-          return say(message, `🎧 Bitrate channel sudah maksimal: **${Math.round(voiceChannel.bitrate / 1000)} kbps**.`);
-        }
-        await voiceChannel.setBitrate(max, `Diminta oleh ${message.author.tag}`);
-        if (queue) tuneAudio(queue);
-        return say(
-          message,
-          `🎧 Bitrate channel dinaikkan ke **${Math.round(max / 1000)} kbps**.` +
-            (max < 128_000 ? ' Batas ini mengikuti level boost server.' : '')
-        );
       }
 
       // ----- Bantuan -----
@@ -862,7 +843,7 @@ client.on(Events.MessageCreate, async (message) => {
             { name: 'Musik', value: c(['play', 'search', 'join', 'leave']) },
             { name: 'Kontrol', value: c(['skip', 'previous', 'pause', 'resume', 'stop', 'seek', 'forward', 'rewind', 'volume', 'loop', 'autoplay']) },
             { name: 'Antrian', value: c(['queue', 'nowplaying', 'shuffle', 'clear', 'remove', 'move', 'skipto']) },
-            { name: 'Lainnya', value: c(['247', 'hq', 'ping']) },
+            { name: 'Lainnya', value: c(['247', 'ping']) },
             { name: 'Tips', value: 'Tulis judul + artis, misalnya `joji glimpse of us`, supaya versi resminya yang diputar. Mau cover/remix? Tambahkan kata "cover" atau "remix".' },
             { name: 'Link', value: 'Bisa memutar link Spotify, Apple Music, YouTube, SoundCloud, dan link audio langsung.' }
           );
@@ -873,55 +854,29 @@ client.on(Events.MessageCreate, async (message) => {
       case 'diag': {
         if (!isAdmin) return;
         const q = args.join(' ') || 'joji glimpse of us';
+        const node = lava.nodeManager.leastUsedNodes()[0] || [...lava.nodeManager.nodes.values()][0];
         const lines = [`**Diagnosa untuk:** ${q}`];
-        lines.push(`Extractor terdaftar: ${[...player.extractors.store.keys()].join(', ') || '(kosong)'}`);
-        lines.push(`Klien stream YouTube: ${process.env.YT_CLIENT || 'IOS (default)'}`);
-        if (voiceChannel) {
-          lines.push(`Bitrate channel: ${Math.round(voiceChannel.bitrate / 1000)} kbps · maksimal server: ${Math.round(message.guild.maximumBitrate / 1000)} kbps`);
+        lines.push(`Lavalink: ${lava.useable ? 'tersambung' : 'TIDAK tersambung'} (${LAVA_HOST}:${LAVA_PORT})`);
+        if (node?.info) {
+          const v = node.info.version;
+          lines.push(`Versi: ${v?.semver ?? '?'} · sumber: ${node.info.sourceManagers.join(', ')}`);
+          lines.push(`Plugin: ${(node.info.plugins || []).map((p) => `${p.name} ${p.version}`).join(', ') || '(tidak ada)'}`);
         }
-
-        try {
-          const r = await musicSearch(q);
-          lines.push(
-            r.length
-              ? `YT Music: ${r.length} hasil, pertama: ${r[0].title} — ${r[0].author} (${formatMs(r[0].durationMS)})`
-              : 'YT Music: 0 hasil'
-          );
-        } catch (e) {
-          lines.push(`YT Music: ERROR - ${String(e.message).slice(0, 200)}`);
-        }
-
-        try {
-          const r = await player.search(q, {
-            requestedBy: message.author,
-            searchEngine: QueryType.YOUTUBE_SEARCH,
-          });
-          lines.push(`YouTube: ${r.tracks.length} hasil (extractor: ${r.extractor?.identifier ?? 'N/A'})`);
-        } catch (e) {
-          lines.push(`YouTube: ERROR - ${String(e.message).slice(0, 200)}`);
-        }
-
-        try {
-          const r = await player.search(q, {
-            requestedBy: message.author,
-            searchEngine: QueryType.SOUNDCLOUD_SEARCH,
-          });
-          const t = r.tracks[0];
-          if (!t) {
-            lines.push('SoundCloud: 0 hasil');
-          } else {
-            lines.push(`SoundCloud: ${r.tracks.length} hasil, pertama: ${t.title}`);
-            const s = await t.extractor.stream(t);
-            if (typeof s === 'string') {
-              lines.push(`Tes audio 5 detik, ffmpeg sistem: ${await ffmpegProbe('ffmpeg', s)}`);
-            } else {
-              lines.push('SoundCloud audio: bukan berupa link (stream langsung)');
+        if (node) {
+          for (const src of ['ytsearch', 'scsearch']) {
+            try {
+              const r = await node.search({ query: q, source: src }, peminta(message.author));
+              const t = r.tracks[0];
+              lines.push(
+                t
+                  ? `${src}: ${r.tracks.length} hasil, pertama: ${clean(t.info.title, 50)} — ${clean(t.info.author, 30)}`
+                  : `${src}: 0 hasil (${r.exception?.message ?? r.loadType})`
+              );
+            } catch (e) {
+              lines.push(`${src}: ERROR - ${String(e.message).slice(0, 150)}`);
             }
           }
-        } catch (e) {
-          lines.push(`SoundCloud: ERROR - ${String(e.message).slice(0, 200)}`);
         }
-
         return message.reply(lines.join('\n').slice(0, 1900));
       }
 
@@ -934,56 +889,22 @@ client.on(Events.MessageCreate, async (message) => {
   }
 });
 
-// Coba buka link audio selama 5 detik lewat ffmpeg, kembalikan hasilnya sebagai teks
-function ffmpegProbe(bin, url) {
-  return new Promise((resolve) => {
-    execFile(
-      bin,
-      ['-hide_banner', '-loglevel', 'error', '-t', '5', '-i', url, '-f', 'null', '-'],
-      { timeout: 25_000 },
-      (err, stdout, stderr) => {
-        const text = String(stderr || '').replace(/https?:\/\/\S+/g, '<url>').trim();
-        if (!err) return resolve(text ? `OK (catatan: ${text.slice(-120)})` : 'OK');
-        const detail = [
-          err.code != null ? `code=${err.code}` : null,
-          err.signal ? `signal=${err.signal}` : null,
-          err.killed ? 'timeout' : null,
-        ]
-          .filter(Boolean)
-          .join(' ');
-        resolve(`GAGAL ${detail} ${text.slice(-200)}`.trim());
-      }
-    );
-  });
-}
-
-client.once(Events.ClientReady, (c) => {
+client.once(Events.ClientReady, async (c) => {
   console.log(`Bot aktif sebagai ${c.user.tag}`);
   c.user.setPresence({
     activities: [{ name: `${PREFIX}help | musik`, type: ActivityType.Listening }],
   });
+  if (lava) {
+    await lava
+      .init({ id: c.user.id, username: c.user.username })
+      .catch((e) => console.error('[lavalink] init gagal:', e.message));
+  }
 });
 
 process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', err));
 
-(async () => {
-  try {
-    const ytOptions = {
-      // Ambil audio berbitrate tertinggi yang tersedia (bukan hanya m4a)
-      overrideDownloadOptions: { type: 'audio', quality: 'best', format: 'any' },
-      // Buffer 16 MB: lagu tidak tersendat kalau koneksi ke YouTube sempat melambat
-      streamOptions: {
-        highWaterMark: 1 << 24,
-        ...(process.env.YT_CLIENT ? { useClient: process.env.YT_CLIENT } : {}),
-      },
-      // YOUTUBE_COOKIE (opsional): cookie akun YouTube, kalau YouTube diblokir dari server
-      ...(process.env.YOUTUBE_COOKIE ? { cookie: process.env.YOUTUBE_COOKIE } : {}),
-    };
-    await player.extractors.register(YoutubeExtractorClass, ytOptions);
-  } catch (e) {
-    console.error('[youtube] extractor gagal didaftarkan:', e);
-  }
-  await player.extractors.loadMulti(DefaultExtractors);
-  console.log('Extractor aktif:', [...player.extractors.store.keys()]);
-  await client.login(TOKEN);
-})();
+if (!TOKEN) {
+  console.error('DISCORD_TOKEN (atau TOKEN) wajib diisi di Railway > Variables.');
+  process.exit(1);
+}
+client.login(TOKEN);
