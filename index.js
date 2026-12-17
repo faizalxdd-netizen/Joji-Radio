@@ -76,12 +76,14 @@ function skorLagu(c, query, index) {
   const author = normalize(c.author);
   const minta = VARIAN.test(query);
   let sk = -index; // pertahankan urutan relevansi dari YouTube
-  if (/ topic$/.test(author)) sk += 40; // kanal otomatis "Artis - Topic" = rilisan resmi
-  if (/vevo$/.test(author.replace(/\s/g, ''))) sk += 25;
+  if (!minta && / topic$/.test(author)) sk += 60; // kanal otomatis "Artis - Topic" = lagu aslinya (versi album/audio)
+  if (!minta && /\b(official )?audio\b/.test(title)) sk += 25; // "Official Audio"
   const qt = tokens(query);
   if (tokens(c.author).some((w) => qt.includes(w))) sk += 15; // nama kanal = nama artis
-  if (/official (audio|video|music video|mv|lyric video|visualizer)/.test(title)) sk += 20;
+  if (minta && VARIAN.test(c.title)) sk += 30; // user memang mencari versi itu (cover/remix/live...)
   if (!minta) {
+    // Visualizer / video klip / video lirik = lagu yang sama tapi bukan versi album/audio
+    if (/\b(visuali[sz]er|official video|video oficial|music video|lyric video|lyrics video|mv|video clip)\b/.test(title)) sk -= 20;
     if (VARIAN.test(c.title)) sk -= 40;
     if (NOISE.test(c.title)) sk -= 40;
     if ((c.durationMS || 0) > 9 * 60_000) sk -= 25; // kompilasi / loop berjam-jam
@@ -100,6 +102,21 @@ function barProgres(pos, dur, panjang = 16) {
   if (!dur) return '';
   const i = Math.min(panjang - 1, Math.max(0, Math.floor((pos / dur) * panjang)));
   return '▬'.repeat(i) + '🔘' + '▬'.repeat(panjang - 1 - i);
+}
+
+// Bersihkan judul YouTube untuk dicari ulang di sumber lain (SoundCloud):
+// "Bad Bunny - Un Coco (360° Visualizer) | Un Verano Sin Ti" -> "Bad Bunny Un Coco"
+function queryCadangan(info) {
+  const artis = String(info.author || '').replace(/\s*-\s*Topic$/i, '').trim();
+  let judul = String(info.title || '')
+    .split('|')[0]
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/\b(official|audio|video|visuali[sz]er|lyrics?|hd|hq)\b/gi, ' ')
+    .replace(/\s+-\s+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const sudahAda = normalize(judul).startsWith(normalize(artis));
+  return `${sudahAda ? '' : artis + ' '}${judul}`.replace(/\s+/g, ' ').trim().slice(0, 100);
 }
 // </PURE>
 
@@ -272,16 +289,26 @@ async function metaDariLink(url) {
 // Daftar kandidat dari teks: YouTube (diberi peringkat), kalau kosong SoundCloud.
 // target = player atau node Lavalink (keduanya punya search()).
 async function kandidat(target, query, user) {
-  for (const src of ['ytsearch', 'scsearch']) {
+  const cari = async (q, src) => {
     try {
-      const res = await target.search({ query, source: src }, user);
-      const tracks = (res.tracks || []).filter((t) => !t.info.isStream);
-      if (tracks.length) return src === 'ytsearch' ? urutkan(tracks, query) : tracks;
+      const res = await target.search({ query: q, source: src }, user);
+      return (res.tracks || []).filter((t) => !t.info.isStream);
     } catch (e) {
       console.error(`[musik] ${src}:`, e.message);
+      return [];
     }
-  }
-  return [];
+  };
+  // Pencarian kedua dengan kata "topic" memunculkan kanal "Artis - Topic" (lagu versi album/audio),
+  // bukan cuma video klip. Hasil digabung lalu diberi peringkat.
+  const [biasa, topic] = await Promise.all([
+    cari(query, 'ytsearch'),
+    VARIAN.test(query) ? Promise.resolve([]) : cari(`${query} topic`, 'ytsearch'),
+  ]);
+  const lihat = new Set();
+  const kunci = (t) => t.info.identifier || t.info.uri || `${t.info.title}|${t.info.author}`;
+  const gabung = [...biasa, ...topic].filter((t) => !lihat.has(kunci(t)) && lihat.add(kunci(t)));
+  if (gabung.length) return urutkan(gabung, query);
+  return cari(query, 'scsearch');
 }
 
 // Cari lagu: link -> langsung ke Lavalink (cadangan: baca halaman); teks -> kandidat teratas
@@ -308,24 +335,29 @@ async function cariLagu(target, query, user) {
 }
 
 // Lagu gagal diputar (mis. YouTube memblokir) -> coba versi SoundCloud
-async function cobaCadangan(player, track) {
+async function cobaCadangan(player, track, sebab) {
   try {
     if (!track?.info || track.userData?.cadangan) return;
-    const q = `${track.info.title} ${track.info.author}`.replace(/[\[\]()]/g, ' ').slice(0, 100);
+    const q = queryCadangan(track.info);
+    const sebabTeks = sebab ? ` Penyebab: ${clean(sebab, 160)}` : '';
     const res = await player.search({ query: q, source: 'scsearch' }, track.requester);
     const cands = (res.tracks || []).filter((t) => !t.info.isStream);
     const pilih = cands.find((t) => Math.abs(t.info.duration - track.info.duration) <= 8000) || cands[0];
     const ch = client.channels.cache.get(player.textChannelId);
     if (!pilih) {
       return void ch?.send({
-        embeds: [baseEmbed().setDescription(`⚠️ Gagal memutar **${clean(track.info.title)}** dan tidak ada cadangannya.`)],
+        embeds: [
+          baseEmbed().setDescription(
+            `⚠️ Gagal memutar **${clean(track.info.title)}** dari sumber utama, dan versi SoundCloud juga tidak ditemukan.${sebabTeks}`
+          ),
+        ],
       }).catch(() => {});
     }
     pilih.userData = { ...(pilih.userData || {}), cadangan: true };
     await player.queue.add(pilih, 0);
     if (!player.playing && !player.paused) await player.play();
     ch?.send({
-      embeds: [baseEmbed().setDescription(`⚠️ **${clean(track.info.title)}** gagal dari sumber utama, memakai versi SoundCloud.`)],
+      embeds: [baseEmbed().setDescription(`⚠️ **${clean(track.info.title)}** gagal dari sumber utama, memakai versi SoundCloud.${sebabTeks}`)],
     }).catch(() => {});
   } catch (e) {
     console.error('[musik] cadangan:', e.message);
@@ -402,7 +434,7 @@ if (lava) {
 
   lava.on('trackError', (player, track, payload) => {
     console.error('[lavalink] trackError:', payload?.exception?.message || payload?.error);
-    cobaCadangan(player, track);
+    cobaCadangan(player, track, payload?.exception?.message || payload?.error);
   });
   lava.on('trackStuck', (player, track) => cobaCadangan(player, track));
 
